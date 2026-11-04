@@ -58,6 +58,13 @@ ln -sfn ~/git/vendor/enigmacurry/agent-skills/skills ~/.claude/skills
 Pick one method or the other. Installing the plugin *and* symlinking
 `skills/` loads every skill twice.
 
+Note that the symlink method installs `skills/` only, so it does **not**
+pick up `hooks/`. Every skill still answers when you type it, but
+`/backlog`'s unprompted capture — a `SessionStart` hook — will be
+missing. On a symlink install, either copy the rule in
+`hooks/session-start.sh` into your agent's always-on instructions, or
+accept that capture only happens when you ask for it.
+
 ## Skills
 
 ### /share
@@ -68,6 +75,30 @@ via rclone and return a public URL. First run walks you through rclone
 remote and bucket configuration. Never self-invoked, and the upload
 itself is deliberately left out of `allowed-tools` so publishing always
 prompts.
+
+### /backlog
+
+A per-project task queue for work you notice but should not stop to do.
+Backed by SQLite rather than a markdown file, because two agents doing
+read-modify-write on a text file silently lose each other's items; here
+writers serialise and work is taken with an atomic claim, so two
+sessions can never pick up the same task. A lease releases items whose
+owner went quiet, so a crashed session cannot park work forever.
+
+Usage: `/backlog` to list, `/backlog add <thing>` to capture,
+`/backlog next` to claim the top item, `/backlog done <id>` to close it.
+Run `skills/backlog/backlog --help` for the full CLI.
+
+The database is per git repository — shared across branches,
+subdirectories and worktrees, separate per repo — and lives outside the
+repo in `${XDG_DATA_HOME:-~/.local/share}/claude-skills/backlog/<slug>/`.
+It is machine-local: installing this plugin reproduces the tool on a new
+machine, not the items. `backlog init` creates one; nothing is created
+implicitly.
+
+Needs `sqlite3` on `PATH`, or `nix` (it falls back to
+`nix build nixpkgs#sqlite` and caches the resolved path), or
+`BACKLOG_SQLITE` pointing at a binary.
 
 ### /rust-axum-template
 
@@ -90,7 +121,13 @@ any scripts it needs:
 .claude-plugin/
   marketplace.json  # catalog; lists this repo as one plugin
   plugin.json       # plugin metadata (name, version, author)
+hooks/
+  hooks.json        # event -> command wiring
+  session-start.sh  # injects the backlog capture rule, when one exists
 skills/
+  backlog/
+    SKILL.md        # skill prompt
+    backlog         # the sqlite-backed CLI
   git-deploy/
     SKILL.md
   rust-axum-template/
@@ -113,6 +150,15 @@ runs, and `disable-model-invocation: true` for skills that should only
 ever run when you type them. The body is the prompt, loaded on
 invocation. Scripts are referenced through `${CLAUDE_SKILL_DIR}`, which
 expands to the skill's own directory.
+
+`hooks/hooks.json` wires plugin-wide hooks. The `SessionStart` entry runs
+`session-start.sh`, which injects the backlog capture rule as session
+context — the part that makes capture happen without being asked, since
+a skill body only loads when invoked. It prints nothing unless the
+current project already has a backlog, so the cost (~200 tokens) is paid
+only where there is something to capture into. Hook scripts are
+referenced through `${CLAUDE_PLUGIN_ROOT}`, and resolve their own
+location as a fallback.
 
 Custom commands were merged into skills, so a flat
 `~/.claude/commands/<name>.md` still works — but the directory form is

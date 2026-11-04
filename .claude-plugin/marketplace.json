@@ -9,7 +9,7 @@
     {
       "name": "agent-skills",
       "source": "./",
-      "description": "git-deploy, rust-axum-template, and share skills"
+      "description": "git-deploy, rust-axum-template, share, and backlog skills"
     }
   ]
 }

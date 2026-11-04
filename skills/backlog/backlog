@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# backlog — a small sqlite-backed task queue, safe for several agents at once.
+#
+# Why sqlite and not a markdown file: concurrent agents doing read-modify-write
+# on a text file silently lose each other's edits. Here writers serialise (WAL +
+# busy_timeout) and a task is claimed with a conditional UPDATE, so exactly one
+# agent can ever win a given item.
+set -euo pipefail
+
+LEASE_MIN="${BACKLOG_LEASE_MIN:-120}"   # an active item whose owner went quiet
+                                        # this long is fair game again
+TIMEOUT_MS="${BACKLOG_TIMEOUT_MS:-10000}"
+
+die() { printf 'backlog: %s\n' "$*" >&2; exit 1; }
+
+# --- sqlite3 discovery -------------------------------------------------------
+# Not installed on NixOS hosts; fall back to nix and cache the resolved path so
+# we pay the lookup once rather than per invocation.
+sqlite_bin() {
+  if [[ -n ${BACKLOG_SQLITE:-} ]]; then printf '%s' "$BACKLOG_SQLITE"; return; fi
+  if command -v sqlite3 >/dev/null 2>&1; then command -v sqlite3; return; fi
+  local cache="${XDG_CACHE_HOME:-$HOME/.cache}/claude-backlog/sqlite3-path" p
+  if [[ -r $cache ]]; then
+    p=$(<"$cache")
+    [[ -x $p ]] && { printf '%s' "$p"; return; }
+  fi
+  local out
+  out=$(nix build nixpkgs#sqlite --no-link --print-out-paths 2>/dev/null | head -1) \
+    || die "need sqlite3: install it, or set BACKLOG_SQLITE to its path"
+  p="$out/bin/sqlite3"
+  [[ -x $p ]] || die "no sqlite3 at $p"
+  mkdir -p "$(dirname "$cache")"
+  printf '%s\n' "$p" >"$cache"
+  printf '%s' "$p"
+}
+
+# --- db location -------------------------------------------------------------
+# Per project, kept out of the repo entirely: branch-agnostic, private, and it
+# never shows up as an untracked file. Machine-local by design -- the harness
+# travels via the plugin, the items do not.
+# Resolve to the *main* repo, not the current checkout: a git worktree is the
+# same project on another branch, and agents running in worktree isolation must
+# share the one backlog rather than each getting a blank throwaway.
+project_root() {
+  local common top
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { pwd; return; }
+  # A submodule's common dir lives in the superproject's .git/modules/<name>;
+  # treat the submodule as its own project instead of unwrapping to that.
+  case $common in */.git/modules/*) git rev-parse --show-toplevel; return ;; esac
+  top=${common%/}; top=${top%/.git}
+  if [[ -n $top && -d $top ]]; then printf '%s' "$top"
+  else git rev-parse --show-toplevel 2>/dev/null || pwd; fi
+}
+
+db_root() {
+  printf '%s' "${BACKLOG_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-skills/backlog}"
+}
+
+db_path() {
+  if [[ -n ${BACKLOG_DB:-} ]]; then printf '%s' "$BACKLOG_DB"; return; fi
+  local slug
+  slug=$(project_root | sed 's|[/_.]|-|g')
+  printf '%s' "$(db_root)/$slug/backlog.db"
+}
+
+SQLITE=$(sqlite_bin)
+DB=$(db_path)
+OWNER="${BACKLOG_OWNER:-${CLAUDE_SESSION_ID:-$(whoami)@$(hostname)/$$}}"
+
+sq() { "$SQLITE" -cmd ".timeout $TIMEOUT_MS" "$DB" "$@"; }
+esc() { printf '%s' "${1//\'/\'\'}"; }   # single quotes doubled for SQL literals
+
+ensure_db() {
+  [[ -f $DB ]] || die "no backlog here yet — run 'backlog init' (would create $DB)"
+}
+
+cmd_init() {
+  mkdir -p "$(dirname "$DB")"
+  sq <<'SQL'
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS items (
+  id         INTEGER PRIMARY KEY,
+  subject    TEXT NOT NULL,
+  note       TEXT NOT NULL DEFAULT '',   -- the WHY, captured while context is live
+  tags       TEXT NOT NULL DEFAULT '',
+  refs       TEXT NOT NULL DEFAULT '',   -- file:line pointers
+  priority   TEXT NOT NULL DEFAULT 'P2',
+  status     TEXT NOT NULL DEFAULT 'pending'
+               CHECK (status IN ('pending','active','done','dropped')),
+  owner      TEXT,
+  claimed_at TEXT,
+  branch     TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS items_open ON items(status, priority, id);
+SQL
+  printf 'backlog ready at %s\n' "$DB"
+}
+
+cmd_add() {
+  local subject="" note="" tags="" refs="" prio="P2"
+  while (($#)); do
+    case $1 in
+      -n|--note)     note=$2; shift 2 ;;
+      -t|--tags)     tags=$2; shift 2 ;;
+      -r|--refs)     refs=$2; shift 2 ;;
+      -p|--priority) prio=$2; shift 2 ;;
+      -*)            die "add: unknown flag $1" ;;
+      *)             subject="${subject:+$subject }$1"; shift ;;
+    esac
+  done
+  [[ -n $subject ]] || die "add: need a subject"
+  case $prio in P1|P2|P3) ;; *) die "add: priority must be P1, P2 or P3" ;; esac
+  ensure_db
+  local branch
+  branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  sq "INSERT INTO items (subject,note,tags,refs,priority,branch)
+      VALUES ('$(esc "$subject")','$(esc "$note")','$(esc "$tags")',
+              '$(esc "$refs")','$(esc "$prio")','$(esc "$branch")');
+      SELECT 'added #' || last_insert_rowid();"
+}
+
+# One row per line, or --json for machine use.
+render() {
+  local where=$1 json=$2
+  if [[ $json == yes ]]; then
+    sq -json "SELECT * FROM items WHERE $where ORDER BY priority, id;"
+  else
+    sq -noheader -newline '
+' "SELECT printf('#%-3d %s %-7s %s%s%s',
+             id, priority, status, subject,
+             CASE WHEN tags='' THEN '' ELSE '  #' || replace(tags,',',' #') END,
+             CASE WHEN owner IS NULL THEN '' ELSE '  <- ' || owner END)
+       FROM items WHERE $where ORDER BY priority, id;"
+  fi
+}
+
+cmd_list() {
+  local json=no filter="status IN ('pending','active')"
+  while (($#)); do
+    case $1 in
+      --json)   json=yes; shift ;;
+      --all)    filter="1=1"; shift ;;
+      --status) filter="status='$(esc "$2")'"; shift 2 ;;
+      --tag)    filter="$filter AND (',' || tags || ',') LIKE '%,$(esc "$2"),%'"; shift 2 ;;
+      *)        die "list: unknown flag $1" ;;
+    esac
+  done
+  ensure_db
+  render "$filter" "$json"
+}
+
+cmd_show() {
+  local id=$1; shift
+  ensure_db
+  if [[ ${1:-} == --json ]]; then
+    sq -json "SELECT * FROM items WHERE id=$((id));"
+  else
+    sq -noheader -newline '
+' "SELECT printf('#%d  %s  [%s %s]%s%s%s%s%s',
+             id, subject, priority, status,
+             CASE WHEN tags='' THEN '' ELSE char(10)||'tags:   '||tags END,
+             CASE WHEN refs='' THEN '' ELSE char(10)||'refs:   '||refs END,
+             CASE WHEN branch IS NULL OR branch='' THEN '' ELSE char(10)||'branch: '||branch END,
+             CASE WHEN owner IS NULL THEN '' ELSE char(10)||'owner:  '||owner||' since '||claimed_at END,
+             CASE WHEN note='' THEN '' ELSE char(10)||char(10)||note END)
+       FROM items WHERE id=$((id));"
+  fi
+}
+
+# Release leases held by sessions that went away, so a crashed agent cannot
+# park an item forever.
+cmd_sweep() {
+  ensure_db
+  sq "UPDATE items SET owner=NULL, claimed_at=NULL, status='pending',
+             updated_at=datetime('now')
+       WHERE status='active' AND claimed_at IS NOT NULL
+         AND claimed_at < datetime('now','-$((LEASE_MIN)) minutes');
+      SELECT CASE changes() WHEN 0 THEN 'nothing stale'
+             ELSE 'released ' || changes() || ' stale claim(s)' END;"
+}
+
+# The concurrency primitive: a conditional UPDATE, then ask whether we won.
+# Silent; returns 1 if someone else got there first.
+try_claim() {
+  local id=$1 won
+  won=$(sq "UPDATE items SET owner='$(esc "$OWNER")', claimed_at=datetime('now'),
+                   status='active', updated_at=datetime('now')
+             WHERE id=$id AND status='pending' AND owner IS NULL;
+            SELECT changes();")
+  [[ $won == 1 ]]
+}
+
+cmd_claim() {
+  local id=$((${1:?claim: need an id})) json=${2:-}
+  ensure_db
+  try_claim "$id" || {
+    printf 'backlog: #%d is already taken or not pending\n' "$id" >&2
+    return 1
+  }
+  cmd_show "$id" ${json:+--json}
+}
+
+# Losing a race must not mean going home empty-handed: when several agents ask
+# for work at once they all see the same lowest id, so retry down the queue
+# until we win one or the queue is genuinely empty.
+cmd_next() {
+  local json=${1:-} id attempts=0
+  ensure_db
+  cmd_sweep >/dev/null
+  while ((attempts++ < 200)); do
+    id=$(sq -noheader "SELECT id FROM items
+                       WHERE status='pending' AND owner IS NULL
+                       ORDER BY priority, id LIMIT 1;")
+    [[ -n $id ]] || { echo "backlog is clear"; return 0; }
+    if try_claim "$id"; then
+      cmd_show "$id" ${json:+--json}
+      return 0
+    fi
+  done
+  die "next: lost $attempts races in a row — too many agents, or a stuck claim"
+}
+
+set_status() {
+  local id=$((${2:?need an id})) new=$1
+  ensure_db
+  sq "UPDATE items SET status='$new', owner=NULL, claimed_at=NULL,
+             updated_at=datetime('now') WHERE id=$id;
+      SELECT CASE changes() WHEN 0 THEN 'no such item' ELSE '#$id $new' END;"
+}
+cmd_done()  { set_status done "$@"; }
+cmd_drop()  { set_status dropped "$@"; }
+
+cmd_release() {
+  local id=$((${1:?release: need an id}))
+  ensure_db
+  sq "UPDATE items SET owner=NULL, claimed_at=NULL, status='pending',
+             updated_at=datetime('now') WHERE id=$id AND status='active';
+      SELECT CASE changes() WHEN 0 THEN 'not active' ELSE '#$id released' END;"
+}
+
+# Append, never overwrite — the note is the accumulated reasoning.
+cmd_note() {
+  local id=$((${1:?note: need an id})); shift
+  local text="$*"
+  [[ -n $text ]] || die "note: need some text"
+  ensure_db
+  sq "UPDATE items
+         SET note = CASE WHEN note='' THEN '$(esc "$text")'
+                         ELSE note || char(10) || char(10) || '$(esc "$text")' END,
+             updated_at=datetime('now')
+       WHERE id=$id;
+      SELECT CASE changes() WHEN 0 THEN 'no such item' ELSE '#$id noted' END;"
+}
+
+# A git-diffable mirror, since a .db tells you nothing in a diff.
+cmd_export() {
+  local out=${1:-}
+  ensure_db
+  [[ -n $out ]] || out="$(dirname "$DB")/BACKLOG.md"
+  {
+    echo "# Backlog"
+    echo
+    sq -noheader -newline '
+' "SELECT printf('- [%s] **#%d %s** (%s)%s%s',
+             CASE status WHEN 'done' THEN 'x' ELSE ' ' END,
+             id, subject, priority,
+             CASE WHEN tags='' THEN '' ELSE '  #' || replace(tags,',',' #') END,
+             CASE WHEN note='' THEN '' ELSE char(10)||'  '||replace(note,char(10),char(10)||'  ') END)
+       FROM items WHERE status != 'dropped' ORDER BY status, priority, id;"
+  } >"$out"
+  printf 'exported %s\n' "$out"
+}
+
+cmd_where() { printf '%s\n' "$DB"; }
+
+usage() {
+  cat <<'USAGE'
+backlog — sqlite-backed task queue, safe for concurrent agents
+
+  init                            create the backlog for this git project
+  add <subject> [-n note] [-t tags] [-r refs] [-p P1|P2|P3]
+  list [--all|--status S] [--tag T] [--json]
+  show <id> [--json]
+  next [--json]                   claim the highest-priority free item
+  claim <id> [--json]             claim a specific item (fails if taken)
+  note <id> <text>                append to an item's reasoning
+  done <id> | drop <id> | release <id>
+  sweep                           free items whose owner went quiet
+  export [path]                   write a git-diffable BACKLOG.md
+  where                           print the db path
+
+env: BACKLOG_DB      explicit db file, overrides per-project resolution
+     BACKLOG_HOME    root for per-project dbs
+                     (default ${XDG_DATA_HOME:-~/.local/share}/claude-skills/backlog)
+     BACKLOG_OWNER   claim identity (default $CLAUDE_SESSION_ID, else user@host/pid)
+     BACKLOG_LEASE_MIN   minutes before a quiet claim is reclaimed (default 120)
+     BACKLOG_SQLITE  path to sqlite3, if neither PATH nor nix should be used
+USAGE
+}
+
+case ${1:-} in
+  init)    shift; cmd_init "$@" ;;
+  add)     shift; cmd_add "$@" ;;
+  list|ls) shift; cmd_list "$@" ;;
+  show)    shift; cmd_show "$@" ;;
+  next)    shift; cmd_next "$@" ;;
+  claim)   shift; cmd_claim "$@" ;;
+  note)    shift; cmd_note "$@" ;;
+  done)    shift; cmd_done "$@" ;;
+  drop)    shift; cmd_drop "$@" ;;
+  release) shift; cmd_release "$@" ;;
+  sweep)   shift; cmd_sweep "$@" ;;
+  export)  shift; cmd_export "$@" ;;
+  where)   shift; cmd_where "$@" ;;
+  ''|-h|--help|help) usage ;;
+  *)       die "unknown command '$1' (try --help)" ;;
+esac

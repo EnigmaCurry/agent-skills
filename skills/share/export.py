@@ -1320,6 +1320,29 @@ footer {{
   border-bottom: 2px solid var(--user-accent);
   pointer-events: none;
 }}
+/* Phones and narrow windows: the desktop sizing (24px base font, a 180px
+   minimap gutter, 3rem chat padding, 75%-wide bubbles) leaves only a
+   sliver for text, so drop the minimap and use the full width. */
+@media (max-width: 768px) {{
+  html {{ font-size: 1em; }}
+  .container,
+  body.chat-mode .container {{ margin-right: auto; padding: 1rem 0.6rem; }}
+  .minimap, #minimapToggle {{ display: none !important; }}
+  .setting-row:has(#minimapToggle) {{ display: none; }}
+  .keybinds {{ display: none; }}
+  header {{ margin-bottom: 1rem; }}
+  header h1 {{ font-size: 1.4rem; }}
+  .subtitle, .message-content {{ overflow-wrap: anywhere; }}
+  .message {{ padding: 0.9rem 0.9rem 0.9rem 1.5rem; }}
+  body.chat-mode .message {{ max-width: 92%; }}
+  body.chat-mode .user-message {{ padding: 0.9rem 1.2rem 0.9rem 1.5rem; }}
+  .message-content table {{ display: block; overflow-x: auto; }}
+  .ask-option {{ flex-wrap: wrap; }}
+  .ask-option-label {{ white-space: normal; }}
+  .modal {{ min-width: 0; width: calc(100vw - 2rem); max-height: calc(100vh - 2rem); overflow-y: auto; }}
+  .setting-control select {{ max-width: 9rem; }}
+  .tts-bar {{ bottom: max(1rem, env(safe-area-inset-bottom)); }}
+}}
 </style>
 </head>
 <body class="dark chat-mode">

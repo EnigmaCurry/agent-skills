@@ -24,7 +24,16 @@ remote, and the output lists every one, marking the default.
 
 ### First-time setup
 
-Never ask for the copyparty password in chat, and never put it on a
+First ask whether the server needs a login. Some copyparty servers
+allow anonymous access, for example one that is only reachable over a
+VPN or LAN. For one of those there is no secret to protect, so create
+the remote yourself:
+
+```bash
+copyparty setup-open NAME URL
+```
+
+Otherwise, never ask for the copyparty password in chat, and never put it on a
 command line yourself. Ask the user for the server URL and a short
 remote name (suggest `copyparty`). The URL can include a volume path,
 e.g. `https://files.example.com/inbox/`. Then run:

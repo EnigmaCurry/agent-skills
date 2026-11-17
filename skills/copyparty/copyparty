@@ -17,6 +17,9 @@ Usage:
                                     remote for a copyparty server (the user
                                     runs it, so the password never reaches
                                     the agent)
+  copyparty setup-open NAME URL     Create a remote for a server that needs
+                                    no login (e.g. one only reachable on a
+                                    private network)
   copyparty ls [-r REMOTE] [PATH]   List a folder on the server (JSON)
   copyparty put [-r REMOTE] [--as NAME] [--overwrite] [--dry-run]
                 SRC [DEST_DIR] [-- RCLONE_FLAGS...]
@@ -90,6 +93,12 @@ case "$cmd" in
         cat <<EOF
 read -rsp 'copyparty password: ' CPP_PW && echo && rclone config create '$1' webdav url='${2%/}/' vendor=owncloud pacer_min_sleep=0.01ms user=k pass="\$CPP_PW" >/dev/null && unset CPP_PW && echo "created remote $1"
 EOF
+        ;;
+    setup-open)
+        [[ $# -eq 2 ]] || die "usage: copyparty setup-open NAME URL"
+        rclone config create "$1" webdav url="${2%/}/" vendor=owncloud pacer_min_sleep=0.01ms >/dev/null
+        rclone lsjson --max-depth 1 "$1:" >/dev/null || die "created remote $1, but listing its root failed"
+        jq -n --arg n "$1" --arg u "${2%/}/" '{created: $n, url: $u}'
         ;;
     ls)
         remote=""

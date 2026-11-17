@@ -1,8 +1,8 @@
 {
   "name": "agent-skills",
   "displayName": "EnigmaCurry's Agent Skills",
-  "version": "0.2.0",
-  "description": "Skills for cloning repos with deploy keys, scaffolding Rust Axum projects, publishing a conversation as a styled HTML page, and keeping a per-project backlog that concurrent agents can share.",
+  "version": "0.3.0",
+  "description": "Skills for cloning repos with deploy keys, scaffolding Rust Axum projects, publishing a conversation as a styled HTML page, copying files to a copyparty server, and keeping a per-project backlog that concurrent agents can share.",
   "author": {
     "name": "EnigmaCurry",
     "url": "https://blog.rymcg.tech"
@@ -17,6 +17,8 @@
     "s3",
     "nix",
     "backlog",
-    "sqlite"
+    "sqlite",
+    "copyparty",
+    "webdav"
   ]
 }

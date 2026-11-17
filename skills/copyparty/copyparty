@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Copy files and folders to a copyparty server over WebDAV, via rclone.
+# Run `copyparty --help` for usage. Machine-readable results go to stdout
+# as JSON; progress and errors go to stderr.
+
+set -euo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-skills/copyparty"
+DEFAULT_FILE="$CONFIG_DIR/default-remote"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  copyparty remotes                 List rclone WebDAV remotes (JSON)
+  copyparty default [NAME]          Show, or set, the default remote
+  copyparty setup-command NAME URL  Print the rclone command that creates a
+                                    remote for a copyparty server (the user
+                                    runs it, so the password never reaches
+                                    the agent)
+  copyparty ls [-r REMOTE] [PATH]   List a folder on the server (JSON)
+  copyparty put [-r REMOTE] [--as NAME] [--overwrite] [--dry-run]
+                SRC [DEST_DIR] [-- RCLONE_FLAGS...]
+                                    Copy file or folder SRC into DEST_DIR
+                                    (default: the remote's root). SRC keeps
+                                    its basename unless --as is given.
+                                    Refuses to replace an existing entry
+                                    unless --overwrite. Never deletes
+                                    anything on the server.
+
+put prints {"kind","remote_path","url","overwrote"} on success.
+EOF
+}
+
+die() { printf '{"error": %s}\n' "$(jq -Rn --arg m "$*" '$m')"; exit 1; }
+
+need() { command -v "$1" >/dev/null || die "$1 is not installed"; }
+need rclone
+need jq
+
+webdav_remotes_json() {
+    rclone config dump | jq -c '[to_entries[]
+        | select(.value.type == "webdav")
+        | {name: .key, url: .value.url, vendor: (.value.vendor // null)}]'
+}
+
+default_remote() {
+    [[ -s "$DEFAULT_FILE" ]] && { cat "$DEFAULT_FILE"; return; }
+    local names
+    names=$(webdav_remotes_json | jq -r '.[].name')
+    if [[ $(grep -c . <<<"$names") -eq 1 ]]; then
+        echo "$names"
+    else
+        die "no default remote set and $(grep -c . <<<"$names") WebDAV remotes exist; pass -r or run 'copyparty default NAME'"
+    fi
+}
+
+remote_url() {
+    local url
+    url=$(webdav_remotes_json | jq -r --arg n "$1" '.[] | select(.name == $n) | .url')
+    [[ -n "$url" ]] || die "no WebDAV remote named '$1' (see 'copyparty remotes')"
+    echo "${url%/}"
+}
+
+# Strip leading/trailing slashes and collapse empties: "a//b/" -> "a/b"
+clean_path() { jq -rn --arg p "$1" '$p | split("/") | map(select(. != "" and . != ".")) | join("/")'; }
+
+# Percent-encode each path segment, keeping the slashes.
+encode_path() { jq -rn --arg p "$1" '$p | split("/") | map(@uri) | join("/")'; }
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+    remotes)
+        def=""; [[ -s "$DEFAULT_FILE" ]] && def=$(cat "$DEFAULT_FILE")
+        webdav_remotes_json | jq --arg d "$def" 'map(. + {default: (.name == $d)})'
+        ;;
+    default)
+        if [[ $# -ge 1 ]]; then
+            remote_url "$1" >/dev/null
+            mkdir -p "$CONFIG_DIR"
+            echo "$1" > "$DEFAULT_FILE"
+        fi
+        jq -n --arg r "$(default_remote)" '{default: $r}'
+        ;;
+    setup-command)
+        [[ $# -eq 2 ]] || die "usage: copyparty setup-command NAME URL"
+        # vendor=owncloud makes rclone send X-OC-Mtime, which copyparty
+        # honours, so uploads keep their modification times. The low pacer
+        # sleep is copyparty's own recommendation; rclone's default throttle
+        # is tuned for slow commercial servers.
+        cat <<EOF
+read -rsp 'copyparty password: ' CPP_PW && echo && rclone config create '$1' webdav url='${2%/}/' vendor=owncloud pacer_min_sleep=0.01ms user=k pass="\$CPP_PW" >/dev/null && unset CPP_PW && echo "created remote $1"
+EOF
+        ;;
+    ls)
+        remote=""
+        [[ "${1:-}" == "-r" ]] && { remote="$2"; shift 2; }
+        remote="${remote:-$(default_remote)}"
+        path=$(clean_path "${1:-}")
+        rclone lsjson "$remote:$path" | jq -c 'map({name: .Name, dir: .IsDir, size: .Size, modified: .ModTime})'
+        ;;
+    put)
+        remote=""; as=""; overwrite=0; dry=0; extra=()
+        pos=()
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -r|--remote) remote="$2"; shift 2 ;;
+                --as) as="$2"; shift 2 ;;
+                --overwrite) overwrite=1; shift ;;
+                --dry-run) dry=1; shift ;;
+                --) shift; extra=("$@"); break ;;
+                -*) die "unknown option $1" ;;
+                *) pos+=("$1"); shift ;;
+            esac
+        done
+        [[ ${#pos[@]} -ge 1 && ${#pos[@]} -le 2 ]] || die "usage: copyparty put [opts] SRC [DEST_DIR]"
+        src="${pos[0]%/}"; [[ -z "$src" ]] && src="/"
+        [[ -e "$src" ]] || die "source does not exist: $src"
+        remote="${remote:-$(default_remote)}"
+        base_url=$(remote_url "$remote")
+        dest_dir=$(clean_path "${pos[1]:-}")
+        name="${as:-$(basename "$(realpath "$src")")}"
+        [[ "$name" != */* && -n "$name" ]] || die "invalid target name: $name"
+        target="${dest_dir:+$dest_dir/}$name"
+
+        # Does the target already exist? A missing parent folder lists as an
+        # error, which simply means nothing is there yet.
+        existing=""
+        if listing=$(rclone lsjson "$remote:$dest_dir" 2>/dev/null); then
+            existing=$(jq -r --arg n "$name" '.[] | select(.Name == $n) | if .IsDir then "dir" else "file" end' <<<"$listing")
+        fi
+        if [[ -n "$existing" && $overwrite -eq 0 ]]; then
+            die "'$target' already exists on $remote as a $existing; re-run with --overwrite to replace it"
+        fi
+
+        flags=(--stats 10s --stats-one-line --stats-log-level NOTICE)
+        [[ $dry -eq 1 ]] && flags+=(--dry-run)
+        if [[ -d "$src" ]]; then
+            kind=dir
+            # copy (never sync): adds and updates files, deletes nothing.
+            rclone copy "$src" "$remote:$target" --create-empty-src-dirs "${flags[@]}" "${extra[@]}" >&2
+        else
+            kind=file
+            rclone copyto "$src" "$remote:$target" "${flags[@]}" "${extra[@]}" >&2
+        fi
+        url="$base_url/$(encode_path "$target")"
+        [[ $kind == dir ]] && url="$url/"
+        jq -n --arg k "$kind" --arg p "$target" --arg u "$url" \
+            --argjson o "$([[ -n "$existing" ]] && echo true || echo false)" \
+            --argjson d "$([[ $dry -eq 1 ]] && echo true || echo false)" \
+            '{kind: $k, remote_path: $p, url: $u, overwrote: $o, dry_run: $d}'
+        ;;
+    -h|--help|help|"") usage ;;
+    *) usage >&2; exit 2 ;;
+esac

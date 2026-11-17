@@ -100,6 +100,18 @@ Needs `sqlite3` on `PATH`, or `nix` (it falls back to
 `nix build nixpkgs#sqlite` and caches the resolved path), or
 `BACKLOG_SQLITE` pointing at a binary.
 
+### /copyparty
+
+Copy a file or folder to a [copyparty](https://github.com/9001/copyparty)
+server over WebDAV and get its URL back. Uses an rclone `webdav` remote
+(`vendor=owncloud`, so modification times are kept). First-time setup
+prints a one-liner that you run yourself with `!`, so the password is
+read silently and never passes through the agent. Uploads use
+`rclone copy`, never `sync`, so nothing on the server is deleted, and an
+existing file is only replaced when you say so (`--overwrite`).
+
+Needs `rclone` and `jq` on `PATH`.
+
 ### /rust-axum-template
 
 Clone the [rust-axum-template](https://github.com/EnigmaCurry/rust-axum-template)
@@ -130,6 +142,9 @@ skills/
     backlog         # the sqlite-backed CLI
   git-deploy/
     SKILL.md
+  copyparty/
+    SKILL.md
+    copyparty       # rclone WebDAV wrapper
   rust-axum-template/
     SKILL.md
   share/

@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# publish — put a Markdown document on the web for a limited time.
+#
+# A thin wrapper around s3-publish.el's `s3p': it publishes to a
+# self-emptying profile (one with a :lifetime, e.g. 7d), so the page and
+# its link both disappear on their own.  It can also set a new machine
+# up: install s3-publish.el, write the profile, and print the command
+# that stores the credentials (run by the user, so the keys never pass
+# through the agent).  Prints JSON on stdout; a failure exits non-zero
+# with {"error": "..."}.
+set -euo pipefail
+
+S3_PUBLISH_REPO=https://github.com/EnigmaCurry/s3-publish.el
+S3_PUBLISH_DIR=${S3_PUBLISH_DIR:-$HOME/git/vendor/enigmacurry/s3-publish.el}
+CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/publish
+SETTINGS=$CONFIG_DIR/s3-publish-settings.el
+AUTHINFO=${PUBLISH_AUTHINFO:-$HOME/.authinfo}
+
+usage() {
+    cat <<'EOF'
+usage: publish [FILE | -] [--title T] [--profile P]
+       publish delete TARGET [--profile P]
+       publish check
+       publish install
+       publish setup ENDPOINT [--name N] [--bucket B] [--lifetime D] [--force]
+       publish setup-command [PROFILE]
+
+  Publish a Markdown document as a temporary HTML page and print its link.
+
+  FILE        A Markdown file, published where it is (images it references
+              come along).  Publishing the same file again replaces the page.
+  -           (or no FILE) Read Markdown from stdin.  It is saved under
+              $PUBLISH_DIR as a new file, so every publish gets a new URL.
+  --title T   Page title (default: the document's own title / first heading)
+  --profile P s3-publish profile (default: $PUBLISH_PROFILE, else the one
+              profile that has a lifetime)
+
+  delete TARGET  Take a page down early: TARGET is the `file' or `url' that
+                 publishing printed (deletes the page and its source)
+
+Setting up a machine:
+
+  check          What is missing, and the next step ({"ok", "next", ...})
+  install        Clone s3-publish.el into $S3_PUBLISH_DIR
+                 (default ~/git/vendor/enigmacurry/s3-publish.el)
+  setup ENDPOINT Write a profile for the bucket at ENDPOINT, e.g.
+                 https://my-scratch.nyc3.digitaloceanspaces.com, to
+                 ~/.config/publish/s3-publish-settings.el.  The bucket name
+                 is the endpoint's first label unless --bucket; the profile
+                 is named after the bucket unless --name; --lifetime is the
+                 bucket's lifecycle (default 7d).
+  setup-command  Print a one-liner for the USER to run: it reads the access
+                 key and secret without echoing them and adds them to
+                 ~/.authinfo (mode 600).
+
+Environment:
+  PUBLISH_PROFILE   Default profile
+  PUBLISH_DIR       Where stdin documents are kept
+                    (default: ${XDG_DATA_HOME:-~/.local/share}/publish)
+  S3P               Path to s3-publish.el's s3p wrapper
+  S3P_SETTINGS_FILE s3-publish settings to use (default: the file `setup'
+                    wrote, if any, else your Emacs custom file)
+EOF
+}
+
+die() {
+    if command -v jq >/dev/null; then jq -n --arg e "$*" '{error: $e}'
+    else printf '{"error": "%s"}\n' "${*//\"/\'}"; fi
+    exit 1
+}
+
+# s3-publish settings: an explicit S3P_SETTINGS_FILE, else the file `setup'
+# wrote, else s3p's own search of the Emacs custom files.
+if [ -z "${S3P_SETTINGS_FILE:-}" ] && [ -f "$SETTINGS" ]; then
+    export S3P_SETTINGS_FILE=$SETTINGS
+fi
+
+find_s3p() {
+    local here c
+    here=$(dirname "$(readlink -f "$0")")
+    if [ -n "${S3P:-}" ]; then printf '%s\n' "$S3P"; return; fi
+    for c in "$here/../s3-publish/s3p" \
+             "$S3_PUBLISH_DIR/claude-skill/s3-publish/s3p" \
+             "$(command -v s3p 2>/dev/null || true)"; do
+        if [ -n "$c" ] && [ -x "$c" ]; then printf '%s\n' "$c"; return; fi
+    done
+}
+
+# The temporary profile: --profile / $PUBLISH_PROFILE, else the only one
+# with a lifetime.  Prints its name, or an error message and returns 1.
+pick_profile() {
+    local s3p=$1 profiles temp
+    [ -z "${profile:-}" ] || { printf '%s\n' "$profile"; return; }
+    if ! profiles=$("$s3p" profiles 2>&1); then
+        if grep -qi "settings" <<<"$profiles"; then
+            echo "no s3-publish settings found (run: publish setup ENDPOINT)"
+        else
+            echo "s3p profiles failed: $(tail -3 <<<"$profiles" | tr '\n' ' ')"
+        fi
+        return 1
+    fi
+    mapfile -t temp < <(jq -r '.[] | select(.lifetime != null) | .name' <<<"$profiles")
+    case ${#temp[@]} in
+        1) printf '%s\n' "${temp[0]}" ;;
+        0) echo "no s3-publish profile has a lifetime (run: publish setup ENDPOINT, or pass --profile)"; return 1 ;;
+        *) echo "several profiles have a lifetime (${temp[*]}); pass --profile or set PUBLISH_PROFILE"; return 1 ;;
+    esac
+}
+
+cmd_check() {
+    local missing=() t s3p prof out next=""
+    for t in jq emacs s3cmd git; do command -v "$t" >/dev/null || missing+=("$t"); done
+    command -v jq >/dev/null || die "jq is not installed (also missing: ${missing[*]})"
+    s3p=$(find_s3p)
+    prof="" creds=false
+    if [ ${#missing[@]} -gt 0 ]; then
+        next="install the missing programs: ${missing[*]}"
+    elif [ -z "$s3p" ]; then
+        next="publish install"
+    elif ! prof=$(pick_profile "$s3p"); then
+        next=$prof; prof=""
+    elif out=$("$s3p" list "$prof" --bucket 2>&1); then
+        creds=true
+    elif grep -qi "no credentials" <<<"$out"; then
+        next="publish setup-command $prof   (the user runs the command it prints)"
+    elif grep -qE "InvalidAccessKeyId|SignatureDoesNotMatch|AccessDenied|403" <<<"$out"; then
+        next="the bucket rejected the credentials for $prof: the user must fix (or delete, then rerun 'publish setup-command $prof') the 'machine s3-publish-$prof' line in $AUTHINFO -- $(tail -2 <<<"$out" | tr '\n' ' ')"
+    else
+        next="listing bucket failed: $(tail -3 <<<"$out" | tr '\n' ' ')"
+    fi
+    jq -n --argjson ok "$([ -z "$next" ] && echo true || echo false)" \
+          --arg next "$next" --arg s3p "$s3p" --arg profile "$prof" \
+          --arg settings "${S3P_SETTINGS_FILE:-}" --argjson creds "$creds" \
+          --argjson missing "$(printf '%s\n' "${missing[@]}" | jq -R . | jq -sc 'map(select(. != ""))')" \
+          '{ok: $ok, next: (if $next == "" then null else $next end),
+            missing: $missing, s3p: (if $s3p == "" then null else $s3p end),
+            settings: (if $settings == "" then null else $settings end),
+            profile: (if $profile == "" then null else $profile end),
+            credentials: $creds}'
+}
+
+cmd_install() {
+    command -v git >/dev/null || die "git is not installed"
+    if [ -d "$S3_PUBLISH_DIR/.git" ]; then
+        jq -n --arg d "$S3_PUBLISH_DIR" '{installed: $d, cloned: false}'; return
+    fi
+    [ ! -e "$S3_PUBLISH_DIR" ] || die "$S3_PUBLISH_DIR exists and is not a git checkout"
+    mkdir -p "$(dirname "$S3_PUBLISH_DIR")"
+    git clone -q "$S3_PUBLISH_REPO" "$S3_PUBLISH_DIR" >&2 || die "git clone failed"
+    jq -n --arg d "$S3_PUBLISH_DIR" '{installed: $d, cloned: true}'
+}
+
+cmd_setup() {
+    local endpoint="" name="" bucket="" lifetime=7d force=0 host salt
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --name) name=$2; shift 2 ;;
+            --bucket) bucket=$2; shift 2 ;;
+            --lifetime) lifetime=$2; shift 2 ;;
+            --force) force=1; shift ;;
+            -*) die "unknown option: $1" ;;
+            *) [ -z "$endpoint" ] || die "only one ENDPOINT may be given"; endpoint=$1; shift ;;
+        esac
+    done
+    [[ $endpoint =~ ^https?://[^/]+/?$ ]] || die "ENDPOINT must be a URL like https://BUCKET.REGION.digitaloceanspaces.com"
+    endpoint=${endpoint%/}
+    host=${endpoint#*://}
+    bucket=${bucket:-${host%%.*}}
+    name=${name:-$bucket}
+    [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "bad profile name: $name"
+    [[ $bucket =~ ^[A-Za-z0-9._-]+$ ]] || die "bad bucket name: $bucket"
+    [[ $lifetime =~ ^[0-9]+[smhdw]?$ ]] || die "bad lifetime: $lifetime (e.g. 7d)"
+    if [ -e "$SETTINGS" ] && [ $force -eq 0 ]; then
+        die "$SETTINGS already exists; pass --force to replace it"
+    fi
+    salt=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    mkdir -p "$CONFIG_DIR"
+    cat >"$SETTINGS" <<EOF
+;; s3-publish settings for the publish skill (written by \`publish setup').
+;; Credentials are not here: they live in auth-source as
+;; machine s3-publish-$name login ACCESS-KEY password SECRET-KEY
+(custom-set-variables
+ '(s3-publish-profiles
+   '((:name "$name" :endpoint "$endpoint" :bucket "$bucket"
+      :public-acl nil :salt "$salt" :rss-feed nil :lifetime "$lifetime"))))
+EOF
+    jq -n --arg f "$SETTINGS" --arg n "$name" --arg b "$bucket" --arg e "$endpoint" \
+          --arg l "$lifetime" \
+          '{settings: $f, profile: $n, bucket: $b, endpoint: $e, lifetime: $l}'
+}
+
+cmd_setup_command() {
+    local name=${1:-} s3p
+    if [ -z "$name" ]; then
+        s3p=$(find_s3p); [ -n "$s3p" ] || die "s3-publish.el not found (run: publish install)"
+        name=$(pick_profile "$s3p") || die "$name"
+    fi
+    [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "bad profile name: $name"
+    if [ -f "$AUTHINFO" ] && grep -qE "^machine s3-publish-$name( |$)" "$AUTHINFO"; then
+        die "$AUTHINFO already has credentials for s3-publish-$name; edit or remove that line first"
+    fi
+    local a
+    a=$(printf '%q' "$AUTHINFO")
+    cat <<EOF
+read -rp 'S3 access key: ' S3K && read -rsp 'S3 secret key: ' S3S && echo && (umask 077; touch $a; chmod 600 $a; printf 'machine s3-publish-$name login "%s" password "%s"\n' "\$S3K" "\$S3S" >> $a) && unset S3K S3S && echo 'saved credentials for s3-publish-$name'
+EOF
+}
+
+cmd_delete() {
+    local target="" s3p
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --profile) profile=$2; shift 2 ;;
+            -*) die "unknown option: $1" ;;
+            *) [ -z "$target" ] || die "only one TARGET may be given"; target=$1; shift ;;
+        esac
+    done
+    [ -n "$target" ] || die "usage: publish delete TARGET [--profile P]"
+    s3p=$(find_s3p); [ -n "$s3p" ] || die "s3-publish.el not found (run: publish install)"
+    profile=$(pick_profile "$s3p") || die "$profile"
+    case "$target" in
+        *://*) target=${target%%\?*} ;;            # a signed URL: drop its query
+        *) [ -e "$target" ] && target=$(realpath -- "$target") ;;
+    esac
+    "$s3p" delete "$target" "$profile"
+}
+
+# --- Subcommands -------------------------------------------------------------
+
+case "${1:-}" in
+    check) shift; cmd_check "$@"; exit ;;
+    delete) shift; command -v jq >/dev/null || die "jq is not installed"; profile=${PUBLISH_PROFILE:-}; cmd_delete "$@"; exit ;;
+    install) shift; cmd_install "$@"; exit ;;
+    setup) shift; command -v jq >/dev/null || die "jq is not installed"; cmd_setup "$@"; exit ;;
+    setup-command) shift; command -v jq >/dev/null || die "jq is not installed"; cmd_setup_command "$@"; exit ;;
+esac
+
+# --- Publishing --------------------------------------------------------------
+
+file="" title="" profile=${PUBLISH_PROFILE:-}
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --title) [ $# -ge 2 ] || die "--title needs a value"; title=$2; shift 2 ;;
+        --profile) [ $# -ge 2 ] || die "--profile needs a value"; profile=$2; shift 2 ;;
+        -) file=-; shift ;;
+        -*) die "unknown option: $1" ;;
+        *) [ -z "$file" ] || die "only one FILE may be given"; file=$1; shift ;;
+    esac
+done
+file=${file:--}
+
+command -v jq >/dev/null || die "jq is not installed"
+s3p=$(find_s3p)
+[ -n "$s3p" ] || die "s3-publish.el not found; run 'publish check' to set this machine up"
+profile=$(pick_profile "$s3p") || die "$profile; run 'publish check' to set this machine up"
+
+# Stdin becomes a new file, named after its first heading.
+if [ "$file" = - ]; then
+    dir=${PUBLISH_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/publish}
+    mkdir -p "$dir"
+    tmp=$(mktemp "$dir/.incoming.XXXXXX")
+    cat >"$tmp"
+    [ -s "$tmp" ] || { rm -f "$tmp"; die "no Markdown on stdin"; }
+    heading=${title:-$(grep -m1 -E '^#{1,6} ' "$tmp" | sed -E 's/^#+ +//' || true)}
+    slug=$(printf '%s' "${heading:-document}" | tr '[:upper:]' '[:lower:]' \
+               | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-50)
+    file="$dir/$(date +%Y%m%d-%H%M%S)-${slug:-document}.md"
+    mv "$tmp" "$file"
+else
+    [ -f "$file" ] || die "no such file: $file"
+    case "${file,,}" in
+        *.md|*.markdown|*.mdown|*.mkd) ;;
+        *) die "not a Markdown file (.md / .markdown): $file" ;;
+    esac
+    file=$(realpath -- "$file")
+fi
+
+args=(publish "$file" "$profile")
+[ -z "$title" ] || args+=(--title "$title")
+if ! out=$("$s3p" "${args[@]}" 2>&1); then
+    if grep -qi "credentials" <<<"$out"; then
+        die "no credentials for profile $profile; run 'publish setup-command $profile' and have the user run what it prints"
+    fi
+    jq -e .error <<<"$out" >/dev/null 2>&1 && { printf '%s\n' "$out"; exit 1; }
+    die "s3p publish failed: $(tail -5 <<<"$out" | tr '\n' ' ')"
+fi
+out=$(jq -c 'select(type == "object" and has("url"))' <<<"$out" 2>/dev/null | tail -1)
+[ -n "$out" ] || die "s3p publish printed no URL"
+
+url=$(jq -r .url <<<"$out")
+case "$url" in
+    https://*) ;;
+    *) url=$("$s3p" sign "$file" 7d "$profile" | jq -r .url) ;;
+esac
+expires=$(sed -nE 's/.*[?&]Expires=([0-9]+).*/\1/p' <<<"$url")
+[ -z "$expires" ] || expires=$(date -d "@$expires" -Iseconds)
+
+jq -n --arg url "$url" --arg expires "$expires" --arg file "$file" \
+      --arg profile "$profile" --argjson res "$out" \
+      '{url: $url, expires: (if $expires == "" then null else $expires end),
+        file: $file, profile: $profile, keys: $res.keys, images: $res.images}'

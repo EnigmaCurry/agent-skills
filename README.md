@@ -112,6 +112,26 @@ existing file is only replaced when you say so (`--overwrite`).
 
 Needs `rclone` and `jq` on `PATH`.
 
+### /publish
+
+Publish Markdown as a temporary web page and get the link back. It
+publishes with [s3-publish.el](https://github.com/EnigmaCurry/s3-publish.el)'s
+`s3p` to your self-emptying profile (the one with a `lifetime`, e.g.
+`7d`), so the page and its signed link both expire on their own.
+Markdown the agent writes is piped on stdin and saved under
+`~/.local/share/publish/`; an existing `.md` file is published in place,
+and publishing it again replaces the page.
+
+On a new machine, `publish check` walks you through setup: it clones
+s3-publish.el, writes the bucket profile to
+`~/.config/publish/s3-publish-settings.el` (unless your Emacs custom
+file already has one with a `lifetime`), and prints a one-liner that
+*you* run with `!` to store the access key and secret in `~/.authinfo`,
+so the keys never pass through the agent. `publish delete` takes a
+page down early.
+
+Needs `emacs`, `s3cmd`, `jq` and `git` on `PATH`.
+
 ### /rust-axum-template
 
 Clone the [rust-axum-template](https://github.com/EnigmaCurry/rust-axum-template)

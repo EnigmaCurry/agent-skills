@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# publish — put a Markdown document on the web for a limited time.
+# publish — put a document or file on the web, temporarily or for good.
 #
-# A thin wrapper around s3-publish.el's `s3p': it publishes to a
-# self-emptying profile (one with a :lifetime, e.g. 7d), so the page and
-# its link both disappear on their own.  It can also set a new machine
-# up: install s3-publish.el, write the profile, and print the command
-# that stores the credentials (run by the user, so the keys never pass
-# through the agent).  Prints JSON on stdout; a failure exits non-zero
-# with {"error": "..."}.
+# A wrapper around s3-publish.el's `s3p' with two modes, each its own
+# bucket (an s3-publish profile):
+#
+#   temporary (default)  a private, self-emptying bucket (a profile with a
+#                        :lifetime, e.g. 7d): a signed link that expires,
+#                        and the page is deleted with it.
+#   permanent            a public bucket WITHOUT a feed: a plain https link
+#                        that never expires and is listed nowhere, so only
+#                        people given the long random URL can find it.
+#
+# A profile that keeps a feed is never used.  It can also set a machine
+# up: install s3-publish.el, add the profiles, and print the command that
+# stores the credentials (run by the user, so the keys never pass through
+# the agent).  Prints JSON on stdout; a failure exits non-zero with
+# {"error": "..."}.
 set -euo pipefail
 
 S3_PUBLISH_REPO=https://github.com/EnigmaCurry/s3-publish.el
@@ -18,43 +26,68 @@ AUTHINFO=${PUBLISH_AUTHINFO:-$HOME/.authinfo}
 
 usage() {
     cat <<'EOF'
-usage: publish [FILE | -] [--title T] [--profile P]
-       publish delete TARGET [--profile P]
+usage: publish [FILE | -] [--permanent] [--title T] [--expires D]
+               [--run-code] [--profile P]
+       publish list [--permanent] [--profile P]
+       publish sign TARGET [--expires D] [--profile P]
+       publish delete TARGET [--permanent] [--profile P]
        publish check
        publish install
-       publish setup ENDPOINT [--name N] [--bucket B] [--lifetime D] [--force]
-       publish setup-command [PROFILE]
+       publish setup ENDPOINT [--permanent] [--name N] [--bucket B] [--lifetime D]
+       publish setup-command [PROFILE] [--permanent]
 
-  Publish a Markdown document as a temporary HTML page and print its link.
+  Publish a file and print its link.  Org and Markdown become styled HTML
+  pages; any other file is uploaded as it is.
 
-  FILE        A Markdown file, published where it is (images it references
-              come along).  Publishing the same file again replaces the page.
-  -           (or no FILE) Read Markdown from stdin.  It is saved under
-              $PUBLISH_DIR as a new file, so every publish gets a new URL.
-  --title T   Page title (default: the document's own title / first heading)
-  --profile P s3-publish profile (default: $PUBLISH_PROFILE, else the one
-              profile that has a lifetime)
+  Without --permanent the link is signed and temporary: it goes to the
+  self-emptying bucket, and the page is deleted when its lifetime is up.
+  With --permanent it goes to the public bucket: a plain link that never
+  expires, listed nowhere, readable by anyone who has it.
 
-  delete TARGET  Take a page down early: TARGET is the `file' or `url' that
-                 publishing printed (deletes the page and its source)
+  FILE          Published where it is (images a document references come
+                along).  Publishing the same file again in the same mode
+                replaces it at the same URL.
+  -             (or no FILE) Read Markdown from stdin.  It is saved under
+                $PUBLISH_DIR as a new file, so every publish gets a new URL.
+  --permanent   Publish to the public bucket instead
+  --title T     Page title (default: the document's own title / first heading)
+  --expires D   Temporary only: how long the link works (30m, 12h, 3d ...).
+                Default, and at most, the bucket's lifetime.
+  --run-code    Org only: tangle and evaluate the document's code blocks.
+                Runs programs on this machine: only when the user said so.
+  --profile P   Use this s3-publish profile instead of the mode's own
+
+  list           Everything in the mode's bucket
+  sign TARGET    A fresh signed link to something published temporarily;
+                 TARGET is the `file' or `url' that publishing printed
+  delete TARGET  Take it down: TARGET is the `file' or `url' that publishing
+                 printed (for a document, deletes the page and its source).
+                 A URL finds its own bucket; a file needs --permanent if
+                 that is where it was published.
 
 Setting up a machine:
 
-  check          What is missing, and the next step ({"ok", "next", ...})
+  check          What is missing, and the next step, for each mode
   install        Clone s3-publish.el into $S3_PUBLISH_DIR
                  (default ~/git/vendor/enigmacurry/s3-publish.el)
-  setup ENDPOINT Write a profile for the bucket at ENDPOINT, e.g.
-                 https://my-scratch.nyc3.digitaloceanspaces.com, to
-                 ~/.config/publish/s3-publish-settings.el.  The bucket name
-                 is the endpoint's first label unless --bucket; the profile
-                 is named after the bucket unless --name; --lifetime is the
-                 bucket's lifecycle (default 7d).
+  setup ENDPOINT Add a profile for the bucket at ENDPOINT, e.g.
+                 https://my-scratch.nyc3.digitaloceanspaces.com, to the
+                 s3-publish settings in use (your Emacs custom file if it
+                 has profiles, else ~/.config/publish/s3-publish-settings.el).
+                 The temporary bucket, with --lifetime (default 7d) being
+                 its lifecycle rule; or with --permanent the public one.
+                 The bucket name is the endpoint's first label unless
+                 --bucket; the profile is named after the bucket unless
+                 --name.
   setup-command  Print a one-liner for the USER to run: it reads the access
                  key and secret without echoing them and adds them to
                  ~/.authinfo (mode 600).
 
 Environment:
-  PUBLISH_PROFILE   Default profile
+  PUBLISH_PROFILE            The temporary profile (default: the one private
+                             profile that has a lifetime)
+  PUBLISH_PERMANENT_PROFILE  The permanent profile (default: the one public
+                             profile that has no feed and no lifetime)
   PUBLISH_DIR       Where stdin documents are kept
                     (default: ${XDG_DATA_HOME:-~/.local/share}/publish)
   S3P               Path to s3-publish.el's s3p wrapper
@@ -69,56 +102,159 @@ die() {
     exit 1
 }
 
+# die, pointing at `check' when what is wrong is that a profile is missing.
+die_profile() {
+    case "$1" in
+        no\ *) die "$1; run 'publish check' to set this machine up" ;;
+        *) die "$1" ;;
+    esac
+}
+
+need_value() { [ "$2" -ge 2 ] || die "$1 needs a value"; }
+
 # s3-publish settings: an explicit S3P_SETTINGS_FILE, else the file `setup'
 # wrote, else s3p's own search of the Emacs custom files.
 if [ -z "${S3P_SETTINGS_FILE:-}" ] && [ -f "$SETTINGS" ]; then
     export S3P_SETTINGS_FILE=$SETTINGS
 fi
 
+# The settings file in use, as s3p would find it; empty if there is none.
+settings_file() {
+    local f
+    if [ -n "${S3P_SETTINGS_FILE:-}" ]; then printf '%s\n' "$S3P_SETTINGS_FILE"; return; fi
+    for f in ~/.emacs.d/custom.el ~/.config/emacs/custom.el ~/.emacs.d/init.el ~/.emacs; do
+        if [ -f "$f" ] && grep -q "s3-publish-profiles" "$f"; then
+            printf '%s\n' "$f"; return
+        fi
+    done
+}
+
 find_s3p() {
     local here c
     here=$(dirname "$(readlink -f "$0")")
     if [ -n "${S3P:-}" ]; then printf '%s\n' "$S3P"; return; fi
-    for c in "$here/../s3-publish/s3p" \
-             "$S3_PUBLISH_DIR/claude-skill/s3-publish/s3p" \
+    for c in "$S3_PUBLISH_DIR/claude-skill/s3-publish/s3p" \
+             "$here/../s3-publish/s3p" \
              "$(command -v s3p 2>/dev/null || true)"; do
         if [ -n "$c" ] && [ -x "$c" ]; then printf '%s\n' "$c"; return; fi
     done
 }
 
-# The temporary profile: --profile / $PUBLISH_PROFILE, else the only one
-# with a lifetime.  Prints its name, or an error message and returns 1.
-pick_profile() {
-    local s3p=$1 profiles temp
-    [ -z "${profile:-}" ] || { printf '%s\n' "$profile"; return; }
-    if ! profiles=$("$s3p" profiles 2>&1); then
-        if grep -qi "settings" <<<"$profiles"; then
-            echo "no s3-publish settings found (run: publish setup ENDPOINT)"
+# --- Profiles ----------------------------------------------------------------
+
+s3p=""
+PROFILES=""                     # `s3p profiles', once loaded
+
+need_s3p() {
+    command -v jq >/dev/null || die "jq is not installed"
+    s3p=$(find_s3p)
+    [ -n "$s3p" ] || die "s3-publish.el not found; run 'publish check' to set this machine up"
+    load_profiles >/dev/null || true    # here, not in a $(...), so PROFILES is kept
+}
+
+# Load PROFILES.  On failure prints why and returns 1.
+load_profiles() {
+    local out
+    [ -z "$PROFILES" ] || return 0
+    if ! out=$("$s3p" profiles 2>&1); then
+        if grep -qi "settings\|s3-publish-profiles" <<<"$out"; then
+            echo "no s3-publish profiles found"
         else
-            echo "s3p profiles failed: $(tail -3 <<<"$profiles" | tr '\n' ' ')"
+            echo "s3p profiles failed: $(tail -3 <<<"$out" | tr '\n' ' ')"
         fi
         return 1
     fi
-    mapfile -t temp < <(jq -r '.[] | select(.lifetime != null) | .name' <<<"$profiles")
-    case ${#temp[@]} in
-        1) printf '%s\n' "${temp[0]}" ;;
-        0) echo "no s3-publish profile has a lifetime (run: publish setup ENDPOINT, or pass --profile)"; return 1 ;;
-        *) echo "several profiles have a lifetime (${temp[*]}); pass --profile or set PUBLISH_PROFILE"; return 1 ;;
-    esac
+    PROFILES=$out
 }
 
-cmd_check() {
-    local missing=() t s3p prof out next=""
-    for t in jq emacs s3cmd git; do command -v "$t" >/dev/null || missing+=("$t"); done
-    command -v jq >/dev/null || die "jq is not installed (also missing: ${missing[*]})"
-    s3p=$(find_s3p)
-    prof="" creds=false
-    if [ ${#missing[@]} -gt 0 ]; then
-        next="install the missing programs: ${missing[*]}"
-    elif [ -z "$s3p" ]; then
-        next="publish install"
-    elif ! prof=$(pick_profile "$s3p"); then
-        next=$prof; prof=""
+profile_field() {               # NAME FIELD -> value ("" if null)
+    jq -r --arg n "$1" --arg f "$2" \
+       '.[] | select(.name == $n) | .[$f] // "" | tostring' <<<"$PROFILES"
+}
+
+# Print the profile for MODE (temporary | permanent): NAME if given, else
+# the mode's environment variable, else the one profile that fits.  On
+# failure prints why and returns 1.  A profile with a feed never fits.
+resolve_profile() {
+    local mode=$1 name=${2:-} msg found
+    msg=$(load_profiles) || { echo "$msg"; return 1; }
+    if [ -z "$name" ]; then
+        if [ "$mode" = permanent ]; then name=${PUBLISH_PERMANENT_PROFILE:-}
+        else name=${PUBLISH_PROFILE:-}; fi
+    fi
+    if [ -n "$name" ]; then
+        [ -n "$(profile_field "$name" name)" ] || { echo "no s3-publish profile named $name"; return 1; }
+        if [ "$(profile_field "$name" feed)" = true ]; then
+            echo "profile $name keeps a feed, which this skill never publishes to"; return 1
+        fi
+        if [ "$mode" = permanent ] && [ "$(profile_field "$name" public)" != true ]; then
+            echo "profile $name is not public, so it cannot hold permanent pages"; return 1
+        fi
+        if [ "$mode" = permanent ] && [ -n "$(profile_field "$name" lifetime)" ]; then
+            echo "profile $name empties itself, so it cannot hold permanent pages"; return 1
+        fi
+        if [ "$mode" = temporary ] && [ "$(profile_field "$name" public)" = true ]; then
+            echo "profile $name is public: pass --permanent to publish there"; return 1
+        fi
+        printf '%s\n' "$name"; return
+    fi
+    if [ "$mode" = permanent ]; then
+        mapfile -t found < <(jq -r '.[] | select(.public == true and .feed != true
+                                                 and .lifetime == null) | .name' <<<"$PROFILES")
+        case ${#found[@]} in
+            1) printf '%s\n' "${found[0]}" ;;
+            0) echo "no permanent profile (public, no feed, no lifetime)"; return 1 ;;
+            *) echo "several profiles are public without a feed (${found[*]}); pass --profile or set PUBLISH_PERMANENT_PROFILE"; return 1 ;;
+        esac
+    else
+        mapfile -t found < <(jq -r '.[] | select(.lifetime != null and .public != true
+                                                 and .feed != true) | .name' <<<"$PROFILES")
+        case ${#found[@]} in
+            1) printf '%s\n' "${found[0]}" ;;
+            0) echo "no temporary profile (private, with a lifetime)"; return 1 ;;
+            *) echo "several profiles have a lifetime (${found[*]}); pass --profile or set PUBLISH_PROFILE"; return 1 ;;
+        esac
+    fi
+}
+
+# Print the profile whose bucket URL (https or s3://) is in.  On failure
+# prints why and returns 1.
+profile_of_url() {
+    local url=$1 msg found
+    msg=$(load_profiles) || { echo "$msg"; return 1; }
+    mapfile -t found < <(jq -r --arg u "$url" \
+        '.[] | . as $p | select(($u | startswith($p.endpoint + "/"))
+                                or ($u | startswith("s3://" + $p.bucket + "/"))) | .name' <<<"$PROFILES")
+    [ ${#found[@]} -gt 0 ] || { echo "$url is not in the bucket of any s3-publish profile"; return 1; }
+    if [ "$(profile_field "${found[0]}" feed)" = true ]; then
+        echo "$url is in profile ${found[0]}, which keeps a feed: this skill does not manage it"; return 1
+    fi
+    printf '%s\n' "${found[0]}"
+}
+
+mode_of() {                     # the mode a profile serves
+    if [ "$(profile_field "$1" public)" = true ]; then echo permanent; else echo temporary; fi
+}
+
+# A link's expiry (from its Expires= query), as an ISO time; empty if none.
+expiry_of() {
+    local e
+    e=$(sed -nE 's/.*[?&]Expires=([0-9]+).*/\1/p' <<<"$1")
+    [ -z "$e" ] || date -d "@$e" -Iseconds
+}
+
+# --- Setting up --------------------------------------------------------------
+
+# One mode's readiness, as JSON: {ok, profile, credentials, next, ...}.
+check_mode() {
+    local mode=$1 prof out creds=false next="" listing=null endpoint code body setup
+    if [ "$mode" = permanent ]; then
+        setup="publish setup ENDPOINT --permanent   (ENDPOINT: the public bucket's URL)"
+    else
+        setup="publish setup ENDPOINT   (ENDPOINT: the self-emptying bucket's URL)"
+    fi
+    if ! prof=$(resolve_profile "$mode"); then
+        next="$prof: $setup"; prof=""
     elif out=$("$s3p" list "$prof" --bucket 2>&1); then
         creds=true
     elif grep -qi "no credentials" <<<"$out"; then
@@ -128,15 +264,49 @@ cmd_check() {
     else
         next="listing bucket failed: $(tail -3 <<<"$out" | tr '\n' ' ')"
     fi
-    jq -n --argjson ok "$([ -z "$next" ] && echo true || echo false)" \
-          --arg next "$next" --arg s3p "$s3p" --arg profile "$prof" \
-          --arg settings "${S3P_SETTINGS_FILE:-}" --argjson creds "$creds" \
+    # A public bucket must not hand its list of keys to anyone who asks.
+    if [ "$mode" = permanent ] && [ -n "$prof" ] && command -v curl >/dev/null; then
+        endpoint=$(profile_field "$prof" endpoint)
+        body=$(mktemp)
+        code=$(curl -s -o "$body" -w '%{http_code}' --max-time 20 "$endpoint/" || true)
+        if [ "$code" = 200 ] && grep -q "<ListBucketResult" "$body"; then
+            listing=false
+            [ -n "$next" ] || next="anyone can list the files in $prof's bucket, so its pages are not unlisted: the user must restrict file listing on the bucket (DigitalOcean: the Space's Settings > File Listing > Restrict)"
+        elif [ "$code" = 403 ]; then
+            listing=true
+        fi
+        rm -f "$body"
+    fi
+    jq -n --arg profile "$prof" --argjson creds "$creds" --arg next "$next" \
+          --arg mode "$mode" --argjson listing "$listing" \
+          '{ok: ($next == ""), profile: (if $profile == "" then null else $profile end),
+            credentials: $creds}
+           + (if $mode == "permanent" then {listing_restricted: $listing} else {} end)
+           + {next: (if $next == "" then null else $next end)}'
+}
+
+cmd_check() {
+    local missing=() t next="" temp=null perm=null
+    for t in jq emacs s3cmd git curl; do command -v "$t" >/dev/null || missing+=("$t"); done
+    command -v jq >/dev/null || die "jq is not installed (also missing: ${missing[*]})"
+    s3p=$(find_s3p)
+    if [ ${#missing[@]} -gt 0 ]; then
+        next="install the missing programs: ${missing[*]}"
+    elif [ -z "$s3p" ]; then
+        next="publish install"
+    else
+        load_profiles >/dev/null || true
+        temp=$(check_mode temporary)
+        perm=$(check_mode permanent)
+    fi
+    jq -n --arg next "$next" --arg s3p "$s3p" --arg settings "$(settings_file)" \
+          --argjson temp "$temp" --argjson perm "$perm" \
           --argjson missing "$(printf '%s\n' "${missing[@]}" | jq -R . | jq -sc 'map(select(. != ""))')" \
-          '{ok: $ok, next: (if $next == "" then null else $next end),
+          '{ok: ($next == "" and $temp.ok and $perm.ok),
+            next: (if $next != "" then $next else ($temp.next // $perm.next) end),
             missing: $missing, s3p: (if $s3p == "" then null else $s3p end),
             settings: (if $settings == "" then null else $settings end),
-            profile: (if $profile == "" then null else $profile end),
-            credentials: $creds}'
+            temporary: $temp, permanent: $perm}'
 }
 
 cmd_install() {
@@ -150,18 +320,66 @@ cmd_install() {
     jq -n --arg d "$S3_PUBLISH_DIR" '{installed: $d, cloned: true}'
 }
 
+# Add one profile to the `s3-publish-profiles' saved in a settings file.
+# Only that list is touched: the new profile is inserted at its end and
+# the rest of the file is left byte for byte as it was.
+add_profile() {
+    PUB_FILE=$1 PUB_NAME=$2 PUB_ENDPOINT=$3 PUB_BUCKET=$4 PUB_SALT=$5 \
+    PUB_PUBLIC=$6 PUB_LIFETIME=$7 \
+    emacs --batch -Q --eval '
+(condition-case err
+    (let* ((file (getenv "PUB_FILE"))
+           (name (getenv "PUB_NAME"))
+           (lifetime (getenv "PUB_LIFETIME"))
+           (profile (append (list :name name
+                                  :endpoint (getenv "PUB_ENDPOINT")
+                                  :bucket (getenv "PUB_BUCKET")
+                                  :public-acl (equal (getenv "PUB_PUBLIC") "1")
+                                  :salt (getenv "PUB_SALT")
+                                  :rss-feed nil)
+                            (and (not (string= lifetime ""))
+                                 (list :lifetime lifetime)))))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (set-syntax-table emacs-lisp-mode-syntax-table)
+        (goto-char (point-min))
+        (unless (re-search-forward "^[ \t]*\\(?:\x27\\)?(s3-publish-profiles\\_>" nil t)
+          (error "No s3-publish-profiles setting in %s" file))
+        (skip-chars-forward " \t\n")
+        (let* ((start (point))
+               (value (save-excursion (read (current-buffer))))
+               (end (scan-sexps start 1)))
+          (unless (and (eq (char-after start) ?\x27)
+                       (eq (car-safe value) (quote quote))
+                       (listp (cadr value))
+                       (eq (char-before end) ?\)))
+            (error "Cannot read the s3-publish-profiles list in %s" file))
+          (dolist (p (cadr value))
+            (when (equal (plist-get p :name) name)
+              (error "%s already has a profile named %s" file name)))
+          (goto-char (1- end))
+          (insert (if (cadr value) "\n     " "") (prin1-to-string profile))
+          (goto-char start)
+          (unless (equal (car (last (cadr (read (current-buffer))))) profile)
+            (error "Adding the profile to %s did not verify; nothing written" file))
+          (write-region nil nil file nil (quote silent)))))
+  (error (princ (error-message-string err) (function external-debugging-output))
+         (kill-emacs 1)))' </dev/null
+}
+
 cmd_setup() {
-    local endpoint="" name="" bucket="" lifetime=7d force=0 host salt
+    local endpoint="" name="" bucket="" lifetime="" permanent=0 host salt file msg
     while [ $# -gt 0 ]; do
         case "$1" in
-            --name) name=$2; shift 2 ;;
-            --bucket) bucket=$2; shift 2 ;;
-            --lifetime) lifetime=$2; shift 2 ;;
-            --force) force=1; shift ;;
+            --name) need_value "$1" $#; name=$2; shift 2 ;;
+            --bucket) need_value "$1" $#; bucket=$2; shift 2 ;;
+            --lifetime) need_value "$1" $#; lifetime=$2; shift 2 ;;
+            --permanent) permanent=1; shift ;;
             -*) die "unknown option: $1" ;;
             *) [ -z "$endpoint" ] || die "only one ENDPOINT may be given"; endpoint=$1; shift ;;
         esac
     done
+    command -v emacs >/dev/null || die "emacs is not installed"
     [[ $endpoint =~ ^https?://[^/]+/?$ ]] || die "ENDPOINT must be a URL like https://BUCKET.REGION.digitaloceanspaces.com"
     endpoint=${endpoint%/}
     host=${endpoint#*://}
@@ -169,91 +387,166 @@ cmd_setup() {
     name=${name:-$bucket}
     [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "bad profile name: $name"
     [[ $bucket =~ ^[A-Za-z0-9._-]+$ ]] || die "bad bucket name: $bucket"
-    [[ $lifetime =~ ^[0-9]+[smhdw]?$ ]] || die "bad lifetime: $lifetime (e.g. 7d)"
-    if [ -e "$SETTINGS" ] && [ $force -eq 0 ]; then
-        die "$SETTINGS already exists; pass --force to replace it"
+    if [ $permanent -eq 1 ]; then
+        [ -z "$lifetime" ] || die "a permanent bucket has no lifetime"
+    else
+        lifetime=${lifetime:-7d}
+        [[ $lifetime =~ ^[0-9]+[smhdw]?$ ]] || die "bad lifetime: $lifetime (e.g. 7d)"
     fi
-    salt=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-    mkdir -p "$CONFIG_DIR"
-    cat >"$SETTINGS" <<EOF
-;; s3-publish settings for the publish skill (written by \`publish setup').
+    file=$(settings_file)
+    if [ -z "$file" ]; then
+        file=$SETTINGS
+        mkdir -p "$CONFIG_DIR"
+        (umask 077; cat >"$file" <<'EOF'
+;; s3-publish settings for the publish skill (written by `publish setup').
 ;; Credentials are not here: they live in auth-source as
-;; machine s3-publish-$name login ACCESS-KEY password SECRET-KEY
+;; machine s3-publish-PROFILE login ACCESS-KEY password SECRET-KEY
 (custom-set-variables
  '(s3-publish-profiles
-   '((:name "$name" :endpoint "$endpoint" :bucket "$bucket"
-      :public-acl nil :salt "$salt" :rss-feed nil :lifetime "$lifetime"))))
+   '()))
 EOF
-    jq -n --arg f "$SETTINGS" --arg n "$name" --arg b "$bucket" --arg e "$endpoint" \
-          --arg l "$lifetime" \
-          '{settings: $f, profile: $n, bucket: $b, endpoint: $e, lifetime: $l}'
+        )
+    fi
+    [ -w "$file" ] || die "cannot write the s3-publish settings file $file"
+    salt=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    if ! msg=$(add_profile "$file" "$name" "$endpoint" "$bucket" "$salt" "$permanent" "$lifetime" 2>&1); then
+        die "${msg:-could not add the profile to $file}"
+    fi
+    jq -n --arg f "$file" --arg n "$name" --arg b "$bucket" --arg e "$endpoint" \
+          --arg l "$lifetime" --argjson p "$permanent" \
+          '{settings: $f, profile: $n, bucket: $b, endpoint: $e,
+            mode: (if $p == 1 then "permanent" else "temporary" end),
+            lifetime: (if $l == "" then null else $l end)}'
 }
 
 cmd_setup_command() {
-    local name=${1:-} s3p
+    local name="" mode=temporary a
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --permanent) mode=permanent; shift ;;
+            -*) die "unknown option: $1" ;;
+            *) [ -z "$name" ] || die "only one PROFILE may be given"; name=$1; shift ;;
+        esac
+    done
     if [ -z "$name" ]; then
-        s3p=$(find_s3p); [ -n "$s3p" ] || die "s3-publish.el not found (run: publish install)"
-        name=$(pick_profile "$s3p") || die "$name"
+        need_s3p
+        name=$(resolve_profile "$mode") || die "$name"
     fi
     [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "bad profile name: $name"
     if [ -f "$AUTHINFO" ] && grep -qE "^machine s3-publish-$name( |$)" "$AUTHINFO"; then
         die "$AUTHINFO already has credentials for s3-publish-$name; edit or remove that line first"
     fi
-    local a
     a=$(printf '%q' "$AUTHINFO")
     cat <<EOF
 read -rp 'S3 access key: ' S3K && read -rsp 'S3 secret key: ' S3S && echo && (umask 077; touch $a; chmod 600 $a; printf 'machine s3-publish-$name login "%s" password "%s"\n' "\$S3K" "\$S3S" >> $a) && unset S3K S3S && echo 'saved credentials for s3-publish-$name'
 EOF
 }
 
-cmd_delete() {
-    local target="" s3p
+# --- What is published -------------------------------------------------------
+
+# Parse the options list, sign and delete share into: target, mode,
+# profile, expires.
+parse_target_args() {
+    target="" mode=temporary profile="" expires=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            --profile) profile=$2; shift 2 ;;
+            --permanent) mode=permanent; shift ;;
+            --profile) need_value "$1" $#; profile=$2; shift 2 ;;
+            --expires) need_value "$1" $#; expires=$2; shift 2 ;;
             -*) die "unknown option: $1" ;;
             *) [ -z "$target" ] || die "only one TARGET may be given"; target=$1; shift ;;
         esac
     done
-    [ -n "$target" ] || die "usage: publish delete TARGET [--profile P]"
-    s3p=$(find_s3p); [ -n "$s3p" ] || die "s3-publish.el not found (run: publish install)"
-    profile=$(pick_profile "$s3p") || die "$profile"
+}
+
+# Settle `target' and `profile' for a command on something published: a
+# URL names its own bucket; a file goes by the mode.
+settle_target() {
     case "$target" in
-        *://*) target=${target%%\?*} ;;            # a signed URL: drop its query
-        *) [ -e "$target" ] && target=$(realpath -- "$target") ;;
+        *://*)
+            target=${target%%\?*}                   # a signed URL: drop its query
+            if [ -z "$profile" ]; then
+                profile=$(profile_of_url "$target") || die_profile "$profile"
+            else
+                profile=$(resolve_profile "$(mode_of "$profile")" "$profile") || die_profile "$profile"
+            fi ;;
+        *)
+            [ ! -e "$target" ] || target=$(realpath -- "$target")
+            profile=$(resolve_profile "$mode" "$profile") || die_profile "$profile" ;;
     esac
-    "$s3p" delete "$target" "$profile"
+}
+
+cmd_list() {
+    local target mode profile expires out
+    parse_target_args "$@"
+    [ -z "$target" ] || die "usage: publish list [--permanent] [--profile P]"
+    need_s3p
+    [ -z "$profile" ] || mode=$(mode_of "$profile")
+    profile=$(resolve_profile "$mode" "$profile") || die_profile "$profile"
+    out=$("$s3p" list "$profile" --bucket) || { printf '%s\n' "$out"; exit 1; }
+    jq -n --arg profile "$profile" --arg mode "$mode" --argjson objects "$out" \
+          '{profile: $profile, mode: $mode, objects: $objects}'
+}
+
+cmd_sign() {
+    local target mode profile expires out url
+    parse_target_args "$@"
+    [ -n "$target" ] || die "usage: publish sign TARGET [--expires D] [--profile P]"
+    need_s3p
+    settle_target
+    [ "$(profile_field "$profile" public)" != true ] \
+        || die "profile $profile is public: its links are not signed and do not expire"
+    expires=${expires:-$(profile_field "$profile" lifetime)}
+    out=$("$s3p" sign "$target" "${expires:-7d}" "$profile") || { printf '%s\n' "$out"; exit 1; }
+    url=$(jq -r .url <<<"$out")
+    jq -n --arg url "$url" --arg expires "$(expiry_of "$url")" --arg profile "$profile" \
+          '{url: $url, expires: (if $expires == "" then null else $expires end), profile: $profile}'
+}
+
+cmd_delete() {
+    local target mode profile expires
+    parse_target_args "$@"
+    [ -n "$target" ] || die "usage: publish delete TARGET [--permanent] [--profile P]"
+    need_s3p
+    settle_target
+    "$s3p" delete "$target" "$profile" | jq --arg profile "$profile" '. + {profile: $profile}'
 }
 
 # --- Subcommands -------------------------------------------------------------
 
 case "${1:-}" in
     check) shift; cmd_check "$@"; exit ;;
-    delete) shift; command -v jq >/dev/null || die "jq is not installed"; profile=${PUBLISH_PROFILE:-}; cmd_delete "$@"; exit ;;
     install) shift; cmd_install "$@"; exit ;;
     setup) shift; command -v jq >/dev/null || die "jq is not installed"; cmd_setup "$@"; exit ;;
     setup-command) shift; command -v jq >/dev/null || die "jq is not installed"; cmd_setup_command "$@"; exit ;;
+    list) shift; cmd_list "$@"; exit ;;
+    sign) shift; cmd_sign "$@"; exit ;;
+    delete) shift; cmd_delete "$@"; exit ;;
 esac
 
 # --- Publishing --------------------------------------------------------------
 
-file="" title="" profile=${PUBLISH_PROFILE:-}
+file="" title="" profile="" mode=temporary expires="" run_code=0
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
-        --title) [ $# -ge 2 ] || die "--title needs a value"; title=$2; shift 2 ;;
-        --profile) [ $# -ge 2 ] || die "--profile needs a value"; profile=$2; shift 2 ;;
+        --permanent) mode=permanent; shift ;;
+        --title) need_value "$1" $#; title=$2; shift 2 ;;
+        --profile) need_value "$1" $#; profile=$2; shift 2 ;;
+        --expires) need_value "$1" $#; expires=$2; shift 2 ;;
+        --run-code) run_code=1; shift ;;
         -) file=-; shift ;;
         -*) die "unknown option: $1" ;;
         *) [ -z "$file" ] || die "only one FILE may be given"; file=$1; shift ;;
     esac
 done
 file=${file:--}
+if [ "$mode" = permanent ] && [ -n "$expires" ]; then
+    die "--expires is for temporary links: a permanent link does not expire"
+fi
 
-command -v jq >/dev/null || die "jq is not installed"
-s3p=$(find_s3p)
-[ -n "$s3p" ] || die "s3-publish.el not found; run 'publish check' to set this machine up"
-profile=$(pick_profile "$s3p") || die "$profile; run 'publish check' to set this machine up"
+need_s3p
+profile=$(resolve_profile "$mode" "$profile") || die_profile "$profile"
 
 # Stdin becomes a new file, named after its first heading.
 if [ "$file" = - ]; then
@@ -269,15 +562,12 @@ if [ "$file" = - ]; then
     mv "$tmp" "$file"
 else
     [ -f "$file" ] || die "no such file: $file"
-    case "${file,,}" in
-        *.md|*.markdown|*.mdown|*.mkd) ;;
-        *) die "not a Markdown file (.md / .markdown): $file" ;;
-    esac
     file=$(realpath -- "$file")
 fi
 
 args=(publish "$file" "$profile")
 [ -z "$title" ] || args+=(--title "$title")
+[ $run_code -eq 0 ] || args+=(--run-code)
 if ! out=$("$s3p" "${args[@]}" 2>&1); then
     if grep -qi "credentials" <<<"$out"; then
         die "no credentials for profile $profile; run 'publish setup-command $profile' and have the user run what it prints"
@@ -289,14 +579,25 @@ out=$(jq -c 'select(type == "object" and has("url"))' <<<"$out" 2>/dev/null | ta
 [ -n "$out" ] || die "s3p publish printed no URL"
 
 url=$(jq -r .url <<<"$out")
-case "$url" in
-    https://*) ;;
-    *) url=$("$s3p" sign "$file" 7d "$profile" | jq -r .url) ;;
-esac
-expires=$(sed -nE 's/.*[?&]Expires=([0-9]+).*/\1/p' <<<"$url")
-[ -z "$expires" ] || expires=$(date -d "@$expires" -Iseconds)
+if [ "$mode" = permanent ]; then
+    case "$url" in
+        https://*\?*|s3://*) die "published to $profile, but it gave no plain public link: $url" ;;
+    esac
+else
+    lifetime=$(profile_field "$profile" lifetime)
+    case "$url" in
+        https://*) [ -z "$expires" ] || url="" ;;   # signed already, unless a length was asked for
+        *) url="" ;;
+    esac
+    if [ -z "$url" ]; then
+        signed=$("$s3p" sign "$file" "${expires:-${lifetime:-7d}}" "$profile") \
+            || die "published to $profile, but signing its link failed: $signed"
+        url=$(jq -r .url <<<"$signed")
+    fi
+fi
 
-jq -n --arg url "$url" --arg expires "$expires" --arg file "$file" \
-      --arg profile "$profile" --argjson res "$out" \
-      '{url: $url, expires: (if $expires == "" then null else $expires end),
+jq -n --arg url "$url" --arg expires "$(expiry_of "$url")" --arg file "$file" \
+      --arg profile "$profile" --arg mode "$mode" --argjson res "$out" \
+      '{url: $url, mode: $mode,
+        expires: (if $expires == "" then null else $expires end),
         file: $file, profile: $profile, keys: $res.keys, images: $res.images}'

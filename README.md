@@ -114,23 +114,34 @@ Needs `rclone` and `jq` on `PATH`.
 
 ### /publish
 
-Publish Markdown as a temporary web page and get the link back. It
-publishes with [s3-publish.el](https://github.com/EnigmaCurry/s3-publish.el)'s
-`s3p` to your self-emptying profile (the one with a `lifetime`, e.g.
-`7d`), so the page and its signed link both expire on their own.
-Markdown the agent writes is piped on stdin and saved under
-`~/.local/share/publish/`; an existing `.md` file is published in place,
-and publishing it again replaces the page.
+Publish a document or file to the web and get the link back, with
+[s3-publish.el](https://github.com/EnigmaCurry/s3-publish.el)'s `s3p`.
+Org and Markdown become styled HTML pages; anything else is uploaded as
+it is. There are two modes, each its own bucket:
+
+- **Temporary** (the default): your private, self-emptying profile (the
+  one with a `lifetime`, e.g. `7d`). You get a signed link, and the page
+  and its link both expire on their own.
+- **Permanent** (when you ask for it): your public profile that keeps no
+  feed. You get a plain link that never expires and is listed nowhere,
+  so only people given the long random URL can find it.
+
+A profile that keeps a feed is never used. Markdown the agent writes is
+piped on stdin and saved under `~/.local/share/publish/`; an existing
+file is published in place, and publishing it again replaces the page.
+`publish list` shows what is in a bucket, `publish sign` makes a fresh
+temporary link, and `publish delete` takes a page down.
 
 On a new machine, `publish check` walks you through setup: it clones
-s3-publish.el, writes the bucket profile to
-`~/.config/publish/s3-publish-settings.el` (unless your Emacs custom
-file already has one with a `lifetime`), and prints a one-liner that
+s3-publish.el, adds each bucket's profile to your s3-publish settings
+(your Emacs custom file if it has profiles, else
+`~/.config/publish/s3-publish-settings.el`), and prints a one-liner that
 *you* run with `!` to store the access key and secret in `~/.authinfo`,
-so the keys never pass through the agent. `publish delete` takes a
-page down early.
+so the keys never pass through the agent. The temporary bucket needs a
+lifecycle rule, and the permanent one needs file listing restricted;
+`check` tests the latter.
 
-Needs `emacs`, `s3cmd`, `jq` and `git` on `PATH`.
+Needs `emacs`, `s3cmd`, `jq`, `git` and `curl` on `PATH`.
 
 ### /rust-axum-template
 

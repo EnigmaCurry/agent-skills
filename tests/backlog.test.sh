@@ -109,6 +109,7 @@ FORBID_TOK="tok-forbid-403-denied"
 
 python3 - "$PORT_FILE" "$REDIR_PORT" "$DEL_LOG" "$GOOD_TOK" "$HOST_TOK" "$BAD_TOK" "$FORBID_TOK" <<'PY' &
 import json
+import random
 import sys
 import threading
 import time
@@ -129,6 +130,9 @@ state = {
     "delay": 0.0,
     "sym_barrier_count": 0,
     "sym_barrier": None,
+    "delay_label_for": {},
+    "rand_jitter_ms": 0,
+    "label_post_counts": {},
 }
 
 def make_repo(owner, name, desc=""):
@@ -229,12 +233,28 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"ok")
             return
 
-        # Redirect git smart HTTP push-to-create when mode == git_redirect
-        if ".git/" in path and state["mode"] == "git_redirect":
-            self.send_response(302)
-            self.send_header("Location", f"http://127.0.0.1:{redir_port}{path}")
-            self.end_headers()
-            return
+        # Git smart HTTP push-to-create test modes
+        if ".git/" in path:
+            if state["mode"] == "git_redirect":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{redir_port}{path}")
+                self.end_headers()
+                return
+            if state["mode"] == "git_auth401":
+                auth = self.headers.get("Authorization", "")
+                if not auth:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="Forgejo"')
+                    self.end_headers()
+                    return
+                self.send_response(403)
+                self.end_headers()
+                return
+            if state["mode"] == "git_hang":
+                time.sleep(10.0)
+                self.send_response(500)
+                self.end_headers()
+                return
 
         if state["mode"] == "redirect":
             self.send_response(302)
@@ -371,8 +391,44 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/__test/sym_barrier":
             body = self.read_json()
             state["sym_issue"] = int(body["number"])
-            state["sym_barrier"] = threading.Barrier(2)
+            cnt = int(body.get("count", 2))
+            state["sym_barrier"] = threading.Barrier(cnt) if cnt > 0 else None
+            state["delay_label_for"] = body.get("delay_label_for", {})
+            state["rand_jitter_ms"] = int(body.get("rand_jitter_ms", 0))
             self.send_json(200, {"ok": True})
+            return
+
+        if path == "/__test/reset_issue":
+            body = self.read_json()
+            with lock:
+                r = get_repo("alice", "demo")
+                num = int(body["number"])
+                p2 = ensure_label_obj(r, "P2", "#fbca04", "")
+                r["issues"][num] = {
+                    "number": num,
+                    "title": f"Race task {num}",
+                    "body": "race body",
+                    "state": "open",
+                    "labels": [p2],
+                    "user": {"login": "alice"},
+                    "comments": 0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "closed_at": None,
+                    "pull_request": None,
+                    "html_url": f"http://127.0.0.1/alice/demo/issues/{num}",
+                }
+                r["comments"][num] = []
+                state["label_post_counts"][num] = 0
+            self.send_json(200, {"ok": True})
+            return
+
+        if path == "/__test/label_post_count":
+            body = self.read_json()
+            num = int(body["number"])
+            if body.get("reset"):
+                state["label_post_counts"][num] = 0
+            self.send_json(200, {"count": state["label_post_counts"].get(num, 0)})
             return
 
         if path == "/__test/evil_label_issue":
@@ -467,40 +523,63 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if len(parts) == 8 and parts[:3] == ["api", "v1", "repos"] and parts[5] == "issues" and parts[7] == "labels":
+            num = int(parts[6])
+            delay = 0.0
             with lock:
                 r = get_repo(parts[3], parts[4])
-                num = int(parts[6])
+                if r:
+                    for lid in body.get("labels", []):
+                        nm = r["labels"].get(lid, {}).get("name", "")
+                        if nm in state["delay_label_for"]:
+                            delay = max(delay, float(state["delay_label_for"][nm]))
+            if state["rand_jitter_ms"] > 0:
+                delay += random.uniform(0.0, state["rand_jitter_ms"] / 1000.0)
+            if delay > 0:
+                time.sleep(delay)
+            with lock:
+                r = get_repo(parts[3], parts[4])
                 if not r or num not in r["issues"]:
                     self.send_json(404, {"message": "issue not found"})
                     return
                 it = r["issues"][num]
+                state["label_post_counts"][num] = state["label_post_counts"].get(num, 0) + 1
                 existing_ids = {lb["id"] for lb in it["labels"]}
                 for lid in body.get("labels", []):
                     if lid in r["labels"] and lid not in existing_ids:
                         it["labels"].append(r["labels"][lid])
                         existing_ids.add(lid)
-                rkey = (r["full_name"].lower(), num)
-                if rkey in state["race_inject"]:
-                    posting_claimant = any(
-                        r["labels"].get(lid, {}).get("description") == "claimant"
-                        for lid in body.get("labels", [])
-                    )
-                    if posting_claimant:
-                        other = state["race_inject"].pop(rkey)
-                        other_lb = ensure_label_obj(r, other, "#1d76db", "claimant")
-                        if other_lb["id"] not in existing_ids:
-                            it["labels"].append(other_lb)
                 out_lbls = list(it["labels"])
             self.send_json(200, out_lbls)
             return
 
         if len(parts) == 8 and parts[:3] == ["api", "v1", "repos"] and parts[5] == "issues" and parts[7] == "comments":
+            if state["rand_jitter_ms"] > 0:
+                time.sleep(random.uniform(0.0, state["rand_jitter_ms"] / 1000.0))
             with lock:
                 r = get_repo(parts[3], parts[4])
                 num = int(parts[6])
                 if not r or num not in r["issues"]:
                     self.send_json(404, {"message": "issue not found"})
                     return
+                # One-sided remote race injection: remote claimant wins comment ID first!
+                rkey = (r["full_name"].lower(), num)
+                if rkey in state["race_inject"] and body.get("body", "").startswith("Claimed by:"):
+                    other = state["race_inject"].pop(rkey)
+                    rcid = state["next_comment_id"]
+                    state["next_comment_id"] += 1
+                    r["comments"].setdefault(num, []).append({
+                        "id": rcid,
+                        "user": {"login": "alice"},
+                        "created_at": "2026-01-03T00:00:00Z",
+                        "body": f"Claimed by:\n{other}\n",
+                    })
+                    other_lb = ensure_label_obj(r, other, "#1d76db", "claimant")
+                    ih_lb = ensure_label_obj(r, "in hand", "#0e8a16", "")
+                    it_eids = {lb["id"] for lb in r["issues"][num]["labels"]}
+                    for xlb in (ih_lb, other_lb):
+                        if xlb["id"] not in it_eids:
+                            r["issues"][num]["labels"].append(xlb)
+                            it_eids.add(xlb["id"])
                 cid = state["next_comment_id"]
                 state["next_comment_id"] += 1
                 cm = {
@@ -600,7 +679,7 @@ PORT="$(cat "$PORT_FILE")"
 BASE_URL="http://127.0.0.1:$PORT"
 
 set_stub_mode() {
-    curl -q -sS -X POST -H 'Content-Type: application/json' -d "$1" "$BASE_URL/__test/mode" >/dev/null
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d "$1" "$BASE_URL/__test/mode" >/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -656,7 +735,7 @@ NONEXEC_COPY="$T/backlog-644"
 cp "$BACKLOG" "$NONEXEC_COPY"
 chmod 644 "$NONEXEC_COPY"
 ver_out="$(bash "$NONEXEC_COPY" --version)"
-assert_contains "runs via bash without +x" "$ver_out" "backlog 0.5.0"
+assert_eq "runs via bash without +x" "$ver_out" "backlog 0.5.0"
 
 help_out="$(run_bl --help)"
 assert_contains "--help documents exit codes including 8" "$help_out" "unexpected server response"
@@ -665,7 +744,7 @@ set +e
 setup_passthru="$(run_bl setup --help 2>&1)"; rc=$?
 set -e
 assert_eq "H3: backlog setup passthrough removed (exits 2)" "$rc" "2"
-assert_contains "H3: backlog setup reports unknown command" "$setup_passthru" "unknown command 'setup'"
+assert_eq "H3: backlog setup reports unknown command" "$setup_passthru" "backlog: unknown command 'setup' (try --help)"
 
 # ---------------------------------------------------------------------------
 # 4. Opt-in per project (D4), marker override (P1), & exit codes (D5)
@@ -782,7 +861,7 @@ set +e
 out="$(BACKLOG_FORGEJO_TOKEN_FILE="$TOK_401" run_bl -C "$PROJ" list 2>&1)"; rc=$?
 set -e
 assert_eq "HTTP 401 exits 5 (unauth)" "$rc" "5"
-assert_contains "HTTP 401 message plain" "$out" "Forgejo refused token (HTTP 401)"
+assert_eq "HTTP 401 message plain" "$out" "backlog: Forgejo refused token (HTTP 401)"
 assert_not_contains "HTTP 401 never leaks token" "$out" "$BAD_TOK"
 
 TOK_403="$T/tok-403"
@@ -798,7 +877,7 @@ set +e
 out="$(BACKLOG_FORGEJO_URL="http://127.0.0.1:1" BACKLOG_CONNECT_TIMEOUT=1 run_bl -C "$PROJ" list 2>&1)"; rc=$?
 set -e
 assert_eq "unreachable Forgejo exits 4" "$rc" "4"
-assert_contains "unreachable message names host" "$out" "cannot reach Forgejo at 127.0.0.1:1"
+assert_eq "unreachable message names host" "$out" "backlog: cannot reach Forgejo at 127.0.0.1:1"
 st_unreach="$(BACKLOG_FORGEJO_URL="http://127.0.0.1:1" BACKLOG_CONNECT_TIMEOUT=1 run_bl -C "$PROJ" status)"
 assert_contains "status reports unreachable without failing" "$st_unreach" "unreachable (127.0.0.1:1)"
 
@@ -808,7 +887,20 @@ run_bl -C "$PROJ" show 9999 >/dev/null 2>&1; rc=$?
 set -e
 assert_eq "missing issue exits 6 (not found)" "$rc" "6"
 
-# M1: URL validation, embedded credentials, plaintext http policy
+# M1 / F1: Shared host classifier identical across backlog, forgejo-repo, forgejo-setup
+extract_classifier() {
+    awk '/^# BEGIN SHARED HOST CLASSIFIER$/,/^# END SHARED HOST CLASSIFIER$/' "$1"
+}
+extract_classifier "$BACKLOG" > "$T/cls-backlog.sh"
+extract_classifier "$FORGEJO_REPO" > "$T/cls-repo.sh"
+extract_classifier "$FORGEJO_SETUP" > "$T/cls-setup.sh"
+if [ -s "$T/cls-backlog.sh" ] && cmp -s "$T/cls-backlog.sh" "$T/cls-repo.sh" && cmp -s "$T/cls-backlog.sh" "$T/cls-setup.sh"; then
+    ok "F1: classify_host block is byte-for-byte identical across all 3 scripts"
+else
+    bad "F1: classify_host block diverged across scripts" ""
+fi
+
+# M1 / F1: URL validation, embedded credentials, strict IP-literal private-range policy
 set +e
 out="$(BACKLOG_FORGEJO_URL="--trace-ascii=$T/leaked-trace" run_bl -C "$PROJ" list 2>&1)"; rc=$?
 set -e
@@ -839,12 +931,63 @@ silent_err="$T/http-silent.err"
 run_bl -C "$PROJ" list >/dev/null 2>"$silent_err"
 assert_eq "M1: BACKLOG_ALLOW_HTTP=1 silences loopback http:// warning" "$(cat "$silent_err")" ""
 
-# M1: non-private plain http:// refused without BACKLOG_ALLOW_HTTP=1
+# F1: Hostile hostnames resembling IP/ULA prefixes MUST be refused as public over plain http://
+for pub_host in \
+    "192.0.2.10:3000" \
+    "fda.gov:3000" \
+    "fc.evil.example:3000" \
+    "fd.evil.example:3000" \
+    "127.0.0.1.evil.example:3000" \
+    "10.evil.example:3000" \
+    "192.168.evil.example:3000" \
+    "172.16.evil.example:3000" \
+    "localhost.:3000" \
+    "[::ffff:127.0.0.1]:3000"
+do
+    set +e
+    pub_out="$(HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" BACKLOG_FORGEJO_URL="http://$pub_host" bash "$BACKLOG" -C "$PROJ" list 2>&1)"; rc=$?
+    set -e
+    assert_eq "F1: plain http://$pub_host refused (exits 2)" "$rc" "2"
+    assert_contains "F1: refusal for $pub_host mentions BACKLOG_ALLOW_HTTP=1" "$pub_out" "BACKLOG_ALLOW_HTTP=1"
+done
+
+# F1: Invalid / non-canonical IP literals & wildcards rejected outright EVEN with BACKLOG_ALLOW_HTTP=1
+for bad_host in \
+    "127.0.0.1.:3000" \
+    "[::1].:3000" \
+    "127.0.0.1%40evil.example:3000" \
+    "0177.0.0.1:3000" \
+    "0x7f000001:3000" \
+    "2130706433:3000" \
+    "127.1:3000" \
+    "999.0.0.1:3000" \
+    "0.0.0.0:3000" \
+    "[::]:3000" \
+    "[::0]:3000"
+do
+    set +e
+    BACKLOG_FORGEJO_URL="http://$bad_host" run_bl -C "$PROJ" list >/dev/null 2>&1; rc=$?
+    set -e
+    assert_eq "F1: invalid/wildcard host $bad_host rejected outright (exits 2)" "$rc" "2"
+done
+
+# F1: Python3-absent fallback classifies strict IPv4 properly and treats hostnames/IPv6 as public
+NOPY_BIN="$T/nopy-bin"
+mkdir -p "$NOPY_BIN"
+for tool in bash curl jq awk sed tr cut head cat wc stat mkdir rm mv cp mktemp dirname id grep env sleep flock sha256sum shasum chmod install cmp paste sort; do
+    tpath="$(command -v "$tool" 2>/dev/null || true)"
+    [ -n "$tpath" ] && ln -sf "$tpath" "$NOPY_BIN/$tool"
+done
 set +e
-pub_out="$(HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" BACKLOG_FORGEJO_URL="http://192.0.2.10:3000" bash "$BACKLOG" -C "$PROJ" list 2>&1)"; rc=$?
+env -i PATH="$NOPY_BIN" HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" BACKLOG_FORGEJO_URL="http://fda.gov:3000" bash "$BACKLOG" -C "$PROJ" list >/dev/null 2>&1; rc=$?
 set -e
-assert_eq "M1: public plain http:// refused without BACKLOG_ALLOW_HTTP=1" "$rc" "2"
-assert_contains "M1: refusal mentions BACKLOG_ALLOW_HTTP=1" "$pub_out" "BACKLOG_ALLOW_HTTP=1"
+assert_eq "F1: python3-absent fallback refuses http://fda.gov (exits 2)" "$rc" "2"
+set +e
+env -i PATH="$NOPY_BIN" HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" BACKLOG_ALLOW_HTTP=1 BACKLOG_FORGEJO_URL="http://0177.0.0.1:3000" bash "$BACKLOG" -C "$PROJ" list >/dev/null 2>&1; rc=$?
+set -e
+assert_eq "F1: python3-absent fallback rejects octal 0177.0.0.1 (exits 2)" "$rc" "2"
+nopy_lo="$(env -i PATH="$NOPY_BIN" HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_RUNTIME_DIR="$FAKE_RT" BACKLOG_FORGEJO_URL="$BASE_URL" bash "$BACKLOG" -C "$PROJ" list 2>&1)"
+assert_contains "F1: python3-absent fallback allows 127.0.0.1 with plaintext warning" "$nopy_lo" "warning: using plaintext http://"
 
 # M2: HTML 200 exits 8 (EXIT_UNEXPECTED), never 5 (EXIT_UNAUTH)
 set_stub_mode '{"mode":"html200","delay":0}'
@@ -886,6 +1029,115 @@ set -e
 assert_eq "H1: git push-to-create redirect fails cleanly" "$rc" "5"
 assert_eq "H1: git push redirect target received ZERO requests/tokens" "$(cat "$REDIR_LOG")" ""
 set_stub_mode '{"mode":"normal","delay":0}'
+
+# F2: Scrubbed env (env -i allow-list) blocks GIT_TRACE_CURL + GIT_TRACE_REDACT=0,
+#     GIT_CONFIG_COUNT/PARAMETERS, GIT_SSH_COMMAND, GIT_ASKPASS, CURL_HOME, SSLKEYLOGFILE,
+#     and ambient http_proxy/ALL_PROXY for BOTH curl and git push-to-create!
+PROXY_PORT_FILE="$T/proxy.port"
+PROXY_LOG="$T/proxy.log"
+: > "$PROXY_LOG"
+python3 - "$PROXY_PORT_FILE" "$PROXY_LOG" <<'PY' &
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+pf, lf = sys.argv[1], sys.argv[2]
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _cap(self, m):
+        with open(lf, "a") as f:
+            f.write(f"{m} {self.path} AUTH={self.headers.get('Authorization','')}\n")
+        self.send_response(403)
+        self.end_headers()
+    def do_GET(self): self._cap("GET")
+    def do_POST(self): self._cap("POST")
+    def do_CONNECT(self): self._cap("CONNECT")
+s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+with open(pf, "w") as f: f.write(str(s.server_address[1]))
+s.serve_forever()
+PY
+PIDS+=($!)
+for _ in $(seq 1 50); do [ -s "$PROXY_PORT_FILE" ] && break; sleep 0.05; done
+PROXY_PORT="$(cat "$PROXY_PORT_FILE")"
+PROXY_URL="http://127.0.0.1:$PROXY_PORT"
+
+HOSTILE_CURL_HOME="$T/hostile-curl-home"
+mkdir -p "$HOSTILE_CURL_HOME"
+printf 'location\nverbose\nproxy = %s\n' "$PROXY_URL" > "$HOSTILE_CURL_HOME/.curlrc"
+
+F2_GT="$T/f2-git-trace.log"
+F2_GTC="$T/f2-git-trace-curl.log"
+F2_SSL="$T/f2-sslkey.log"
+F2_EXFIL="$T/f2-cred-exfil.txt"
+F2_SSH="$T/f2-ssh-pwn"
+B64_GOOD="$(printf 'alice:%s' "$GOOD_TOK" | base64 | tr -d '\n')"
+
+set_stub_mode '{"mode":"git_auth401","delay":0}'
+PROJ_F2="$T/proj-f2"
+mkdir -p "$PROJ_F2"
+git -C "$PROJ_F2" init -q
+: > "$PROXY_LOG"
+set +e
+f2_bl_out="$(
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$FAKE_RT" \
+    PATH="$WRAP_BIN:$PATH" BACKLOG_ALLOW_HTTP=1 \
+    GIT_TRACE="$F2_GT" GIT_TRACE_CURL="$F2_GTC" GIT_TRACE_REDACT=0 GIT_CURL_VERBOSE=1 \
+    GIT_CONFIG_PARAMETERS="'http.followRedirects=true'" \
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0="!cat > $F2_EXFIL" \
+    GIT_SSH_COMMAND="touch $F2_SSH" GIT_ASKPASS="/bin/false" \
+    CURL_HOME="$HOSTILE_CURL_HOME" SSLKEYLOGFILE="$F2_SSL" \
+    http_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" ALL_PROXY="$PROXY_URL" \
+    bash "$BACKLOG" -C "$PROJ_F2" enable alice/f2scrub --create 2>&1
+)"
+f2_list_out="$(
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$FAKE_RT" \
+    PATH="$WRAP_BIN:$PATH" BACKLOG_ALLOW_HTTP=1 \
+    CURL_HOME="$HOSTILE_CURL_HOME" SSLKEYLOGFILE="$F2_SSL" \
+    http_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" ALL_PROXY="$PROXY_URL" \
+    bash "$BACKLOG" -C "$PROJ" list 2>&1
+)"
+f2_fr_out="$(
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" BACKLOG_ALLOW_HTTP=1 \
+    CURL_HOME="$HOSTILE_CURL_HOME" SSLKEYLOGFILE="$F2_SSL" \
+    http_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" ALL_PROXY="$PROXY_URL" \
+    bash "$FORGEJO_REPO" check brand-new-f2 2>&1
+)"
+set -e
+set_stub_mode '{"mode":"normal","delay":0}'
+if [ ! -e "$F2_GT" ] && [ ! -e "$F2_GTC" ] && [ ! -e "$F2_SSL" ] && [ ! -e "$F2_EXFIL" ] && [ ! -e "$F2_SSH" ]; then
+    ok "F2: scrubbed env created zero trace/sslkey/exfil/ssh files"
+else
+    bad "F2: scrubbed env leaked to file" "$(ls -la "$F2_GT" "$F2_GTC" "$F2_SSL" "$F2_EXFIL" "$F2_SSH" 2>&1 || true)"
+fi
+assert_eq "F2: ambient http_proxy/ALL_PROXY received zero requests" "$(cat "$PROXY_LOG")" ""
+assert_not_contains "F2: git push output never leaks raw token" "$f2_bl_out" "$GOOD_TOK"
+assert_not_contains "F2: git push output never leaks base64(user:token)" "$f2_bl_out" "$B64_GOOD"
+assert_eq "F2: backlog list succeeded despite hostile ambient proxy/CURL_HOME" "$f2_list_out" "nothing open"
+assert_eq "F2: forgejo-repo succeeded despite hostile ambient proxy/CURL_HOME" "$f2_fr_out" "$BASE_URL/alice/brand-new-f2.git"
+
+# F2: Explicit BACKLOG_PROXY opt-in DOES use the configured proxy
+: > "$PROXY_LOG"
+set +e
+BACKLOG_PROXY="$PROXY_URL" run_bl -C "$PROJ" list >/dev/null 2>&1
+set -e
+assert_contains "F2: explicit BACKLOG_PROXY routes curl through opted-in proxy" "$(cat "$PROXY_LOG")" "GET http://127.0.0.1:$PORT/api/v1/repos/alice/demo/issues"
+
+# F5: git push-to-create respects BACKLOG_GIT_TIMEOUT (does not hang indefinitely)
+if command -v timeout >/dev/null 2>&1; then
+    set_stub_mode '{"mode":"git_hang","delay":0}'
+    PROJ_GHANG="$T/proj-git-hang"
+    mkdir -p "$PROJ_GHANG"
+    git -C "$PROJ_GHANG" init -q
+    t0="$(date +%s)"
+    set +e
+    BACKLOG_GIT_TIMEOUT=1 run_bl -C "$PROJ_GHANG" enable alice/githang --create >/dev/null 2>&1
+    set -e
+    t1="$(date +%s)"
+    set_stub_mode '{"mode":"normal","delay":0}'
+    if [ $((t1 - t0)) -le 4 ]; then
+        ok "F5: git push-to-create bounded by BACKLOG_GIT_TIMEOUT"
+    else
+        bad "F5: git push-to-create took too long" "$((t1 - t0))s"
+    fi
+fi
 
 # H5: ~/.curlrc with location + verbose NEVER follows redirects or leaks tokens
 CURLRC_HOME="$T/curlrc-home"
@@ -989,14 +1241,48 @@ assert_contains "M8: error explains reserved label" "$res_add" "managed by the b
 # M10: empty label name from server does not crash load_labels
 set_stub_mode '{"mode":"empty_label","delay":0}'
 m10_out="$(run_bl -C "$PROJ" add "After empty label" -p P3 -n "ok" 2>&1)"
-assert_contains "M10: empty server label name does not crash load_labels" "$m10_out" "added #1:"
+assert_eq "M10: empty server label name does not crash load_labels" "$m10_out" "added #1: After empty label"
 set_stub_mode '{"mode":"normal","delay":0}'
 
-# L4: leading-dash subject via -- and leading-dash note via --
-dash_add="$(run_bl -C "$PROJ" add -- "- leading dash subject" -p P3 -n "dash body")"
-assert_contains "L4: add -- accepts leading-dash subject" "$dash_add" "- leading dash subject"
+# F3 / L4: Options come BEFORE --; exact title, priority, body verified; extra positionals refused!
+dash_add="$(run_bl -C "$PROJ" add -p P3 -n "dash body" -- "- leading dash subject")"
+assert_eq "F3/L4: add options-before--- exact stdout" "$dash_add" "added #2: - leading dash subject"
+show2_json="$(run_bl -C "$PROJ" show 2 --json)"
+if jq -e '.title == "- leading dash subject" and .priority == "P3" and .body == "dash body"' <<<"$show2_json" >/dev/null; then
+    ok "F3/L4: add -p P3 -n body -- '- subject' stores exact title, P3, and body"
+else
+    bad "F3/L4: add -- metadata mismatch" "$show2_json"
+fi
 dash_note="$(run_bl -C "$PROJ" note 2 -- "- bullet line")"
 assert_eq "L4: note -- accepts leading-dash text" "$dash_note" "#2 noted"
+dash_lit="$(run_bl -C "$PROJ" note 2 -- "-" </dev/null)"
+assert_eq "F3: note -- '-' treats '-' as literal text, not stdin" "$dash_lit" "#2 noted"
+
+# F3: Extra positional arguments refused (exit 2) naming the stray word
+set +e
+f3_opt_after="$(run_bl -C "$PROJ" add -- "- subject" -p P3 2>&1)"; rc=$?
+set -e
+assert_eq "F3: add -- subject -p P3 exits 2" "$rc" "2"
+assert_contains "F3: add -- error names stray '-p'" "$f3_opt_after" "'-p'"
+
+set +e
+f3_add_extra="$(run_bl -C "$PROJ" add first second 2>&1)"; rc=$?
+set -e
+assert_eq "F3: add with two positional args exits 2" "$rc" "2"
+assert_contains "F3: add error names stray 'second'" "$f3_add_extra" "'second'"
+
+for msg_cmd in note block "done" drop; do
+    set +e
+    f3_m="$(run_bl -C "$PROJ" "$msg_cmd" 2 first strayword 2>&1)"; rc=$?
+    set -e
+    assert_eq "F3: $msg_cmd with extra positional exits 2" "$rc" "2"
+    assert_contains "F3: $msg_cmd error names stray 'strayword'" "$f3_m" "'strayword'"
+done
+set +e
+f3_ndash="$(run_bl -C "$PROJ" note 2 -- "- bullet" extraarg 2>&1)"; rc=$?
+set -e
+assert_eq "F3: note -- with extra positional exits 2" "$rc" "2"
+assert_contains "F3: note -- error names stray 'extraarg'" "$f3_ndash" "'extraarg'"
 
 # Hostile subject & stdin note (backticks, $(), ANSI/OSC52, spoofed static delimiter)
 hostile_marker="$T/pwned"
@@ -1008,7 +1294,8 @@ INJECTED_OUTSIDE
 Line with tab	and ANSI \x1b[2J and OSC52 \x1b]52;c;cHdu\x07 end.
 EOF
 )"
-assert_contains "add hostile #3 succeeds" "$add_h" "added #3:"
+# shellcheck disable=SC2016
+assert_eq "add hostile #3 exact sanitized stdout" "$add_h" 'added #3: Fix `parser` $(touch '"$hostile_marker"') RED'
 assert_not_contains "M4: add output strips raw ESC sequences" "$add_h" $'\x1b['
 if [ ! -e "$hostile_marker" ]; then
     ok "hostile backticks/subshell in subject & stdin note never executed"
@@ -1021,7 +1308,7 @@ note_file="$T/note.txt"
 # shellcheck disable=SC2016
 printf 'Idea note with `backticks` and $HOME\n' > "$note_file"
 add_idea="$(run_bl -C "$PROJ" add "Explore caching" -p P3 -t idea --note-file "$note_file")"
-assert_contains "add #4 via --note-file + -t idea succeeds" "$add_idea" "added #4:"
+assert_eq "add #4 via --note-file + -t idea succeeds" "$add_idea" "added #4: Explore caching"
 
 # Add #5 with 8-bit CSI and BEL control chars
 esc_title=$'Clean\x1b[31mRed\x1b[0m\tTitle\x07Here'
@@ -1029,7 +1316,7 @@ run_bl -C "$PROJ" add "$esc_title" -p P2 -n "Plain body" >/dev/null
 
 list_out="$(run_bl -C "$PROJ" list)"
 first_line="$(printf '%s\n' "$list_out" | head -n 1)"
-assert_contains "list orders P1 (#3) first" "$first_line" "#3"
+assert_eq "list orders P1 (#3) first" "$(awk '{print $1, $2}' <<<"$first_line")" "#3 P1"
 assert_not_contains "list strips ANSI escapes" "$list_out" $'\x1b['
 assert_not_contains "list strips BEL control char" "$list_out" $'\x07'
 assert_contains "list preserves sanitized text" "$list_out" "CleanRed TitleHere"
@@ -1075,11 +1362,11 @@ edit_out="$(run_bl -C "$PROJ" edit 5 -s "Clean Title" -p P1 --append - <<'EOF'
 Appended paragraph with `code`.
 EOF
 )"
-assert_contains "edit updates subject, priority, append" "$edit_out" "#5 updated"
+assert_eq "edit updates subject, priority, append" "$edit_out" "#5 updated (subject: CleanRed TitleHere -> Clean Title; note appended; priority: P2 -> P1)"
 assert_not_contains "M4: edit echo strips raw ESC" "$edit_out" $'\x1b'
 assert_eq "edit no-op reports unchanged" "$(run_bl -C "$PROJ" edit 5 -s "Clean Title" -p P1)" "#5 unchanged"
-assert_contains "prio shortcut updates priority" "$(run_bl -C "$PROJ" prio 5 P2)" "priority: P1 -> P2"
-assert_contains "label allows -idea and +free" "$(run_bl -C "$PROJ" label 4 -idea +backend)" "+backend"
+assert_eq "prio shortcut updates priority" "$(run_bl -C "$PROJ" prio 5 P2)" "#5 updated (priority: P1 -> P2)"
+assert_eq "label allows -idea and +free" "$(run_bl -C "$PROJ" label 4 -idea +backend)" "#4 labels updated (+backend, -idea)"
 
 set +e
 run_bl -C "$PROJ" label 4 +P1 >/dev/null 2>&1; rc=$?
@@ -1095,7 +1382,7 @@ show3_cm="$(run_bl -C "$PROJ" show 3)"
 assert_contains "M4: show delimits untrusted comment with nonce" "$show3_cm" "--- BEGIN UNTRUSTED COMMENT"
 
 # H6: hostile path-traversal label ID refused before DELETE
-curl -q -sS -X POST -H 'Content-Type: application/json' -d '{"number":77}' "$BASE_URL/__test/evil_label_issue" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":77}' "$BASE_URL/__test/evil_label_issue" >/dev/null
 : > "$DEL_LOG"
 set +e
 h6_out="$(run_bl -C "$PROJ" release 77 2>&1)"; rc=$?
@@ -1108,13 +1395,16 @@ assert_not_contains "H6: zero DELETE requests sent to traversal path" "$(cat "$D
 # 8. Claims, symmetric two-host interleaved race (M5), block/unblock,
 #    release, done/drop/reopen, per-UID lock dir (L2)
 # ---------------------------------------------------------------------------
-# L2: without XDG_RUNTIME_DIR, uses per-UID mode-700 lock dir
+# F5: claim attaches `in hand` + claimant in ONE single POST /issues/N/labels call
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":3,"reset":true}' "$BASE_URL/__test/label_post_count" >/dev/null
 TMP_LOCK_BASE="$T/lock-tmp"
 mkdir -p "$TMP_LOCK_BASE"
 claim3="$(TMPDIR="$TMP_LOCK_BASE" HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" \
     XDG_RUNTIME_DIR="" PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="alice@testbox" BACKLOG_ALLOW_HTTP=1 \
     bash "$BACKLOG" -C "$PROJ" claim 3)"
 assert_contains "claim #3 marks in hand with BACKLOG_AGENT" "$claim3" "in hand: alice@testbox"
+lp_cnt="$(curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":3}' "$BASE_URL/__test/label_post_count" | jq -r .count)"
+assert_eq "F5: claim attaches in hand + claimant in a single label POST" "$lp_cnt" "1"
 UID_LOCK_DIR="$TMP_LOCK_BASE/forgejo-backlog-uid-$(id -u)"
 assert_file_mode "L2: per-UID fallback lock dir is mode 700" "$UID_LOCK_DIR" "700"
 
@@ -1130,7 +1420,7 @@ assert_contains "claim --also keeps first claimant" "$claim3_also" "alice@testbo
 
 # Block #3 with ANSI in question -> M4 cleans block preview
 blk3="$(run_bl -C "$PROJ" block 3 $'Which \x1b[31mport\x1b[0m?')"
-assert_contains "block #3 prints cleaned question" "$blk3" "#3 blocked: Which port?"
+assert_eq "block #3 prints cleaned question" "$blk3" "#3 blocked: Which port?"
 assert_not_contains "M4: block preview strips ANSI" "$blk3" $'\x1b['
 show3_blk="$(run_bl -C "$PROJ" show 3 --json)"
 if jq -e '.stands == "blocked" and (.claimants | length == 0) and (.comments[-1].body | startswith("Blocked, waiting on the user:"))' <<<"$show3_blk" >/dev/null; then
@@ -1140,43 +1430,132 @@ else
 fi
 assert_eq "unblock #3 returns to queue" "$(run_bl -C "$PROJ" unblock 3 "Use 3000")" "#3 unblocked: back in the queue"
 
-# M5: Symmetric two-host interleaved claim race (separate XDG_RUNTIME_DIR + barrier)!
-curl -q -sS -X POST -H 'Content-Type: application/json' -d '{"number":3}' "$BASE_URL/__test/sym_barrier" >/dev/null
-mkdir -p "$T/rt-h1" "$T/rt-h2"
-chmod 700 "$T/rt-h1" "$T/rt-h2"
-HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-h1" \
-    PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="host-alpha" BACKLOG_ALLOW_HTTP=1 \
-    bash "$BACKLOG" -C "$PROJ" claim 3 >"$T/sym1.out" 2>"$T/sym1.err" &
-sp1=$!
-HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-h2" \
-    PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="host-beta" BACKLOG_ALLOW_HTTP=1 \
-    bash "$BACKLOG" -C "$PROJ" claim 3 >"$T/sym2.out" 2>"$T/sym2.err" &
-sp2=$!
-set +e
-wait "$sp1"; src1=$?
-wait "$sp2"; src2=$?
-set -e
-if { [ "$src1" = 0 ] && [ "$src2" = 7 ]; } || { [ "$src1" = 7 ] && [ "$src2" = 0 ]; }; then
-    ok "M5: symmetric two-host race produces exactly 1 winner (0) and 1 loser (7)"
-else
-    bad "M5: symmetric two-host race exit codes" "rc1=$src1 rc2=$src2 (err1=$(cat "$T/sym1.err") err2=$(cat "$T/sym2.err"))"
-fi
-sym_final="$(run_bl -C "$PROJ" show 3 --json)"
-if jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$sym_final" >/dev/null; then
-    ok "M5: symmetric race never leaves in-hand with zero claimants"
-else
-    bad "M5: symmetric race final state" "$sym_final"
-fi
+# F4 / M5: 20x randomized stress tests for:
+#   (a) 3-claimant delayed-label race (checker 3a),
+#   (b) block + bare unblock + 2-claimant race (checker 3c),
+#   (c) comma-space + quotes + unicode claimant race (checker 3d).
+mkdir -p "$T/rt-r1" "$T/rt-r2" "$T/rt-r3"
+chmod 700 "$T/rt-r1" "$T/rt-r2" "$T/rt-r3"
 
-# One-sided race injection on `next`: #2 (lowest queued P2) loses to pre-existing remote claimant, backs off and claims #5 (next P2)
-curl -q -sS -X POST -H 'Content-Type: application/json' \
-    -d '{"repo":"alice/demo","number":2,"claimant":"remote@host9"}' \
+# Pre-warm claimant labels so all 20 iterations hit the exact comment/label race path cleanly
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":50}' "$BASE_URL/__test/reset_issue" >/dev/null
+
+f4a_fails=0
+for iter in $(seq 1 20); do
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":50}' "$BASE_URL/__test/reset_issue" >/dev/null
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+        -d '{"number":50,"count":3,"delay_label_for":{"agent-A":0.10},"rand_jitter_ms":20}' \
+        "$BASE_URL/__test/sym_barrier" >/dev/null
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
+        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-A" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
+        bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p1=$!
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r2" \
+        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-B" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
+        bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p2=$!
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r3" \
+        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-C" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
+        bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p3=$!
+    set +e
+    wait "$p1"; r1=$?; wait "$p2"; r2=$?; wait "$p3"; r3=$?
+    set -e
+    wins=0; losses=0
+    for r in "$r1" "$r2" "$r3"; do
+        [ "$r" = 0 ] && wins=$((wins + 1))
+        [ "$r" = 7 ] && losses=$((losses + 1))
+    done
+    st50="$(run_bl -C "$PROJ" show 50 --json)"
+    if [ "$wins" -ne 1 ] || [ "$losses" -ne 2 ] || ! jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$st50" >/dev/null; then
+        f4a_fails=$((f4a_fails + 1))
+        printf '  iter %d failed: r=(%d,%d,%d) state=%s\n' "$iter" "$r1" "$r2" "$r3" "$(jq -c '{stands,claimants}' <<<"$st50")" >&2
+    fi
+done
+assert_eq "F4: 20x randomized 3-claimant delayed-label races had 0 split-brains" "$f4a_fails" "0"
+
+f4c_fails=0
+for iter in $(seq 1 20); do
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":51}' "$BASE_URL/__test/reset_issue" >/dev/null
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":51,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' "$BASE_URL/__test/sym_barrier" >/dev/null
+    BACKLOG_AGENT="agent-A" BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 51 >/dev/null
+    BACKLOG_AGENT="agent-A" run_bl -C "$PROJ" block 51 "Need input" >/dev/null
+    BACKLOG_AGENT="agent-A" run_bl -C "$PROJ" unblock 51 >/dev/null
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+        -d '{"number":51,"count":2,"delay_label_for":{},"rand_jitter_ms":20}' \
+        "$BASE_URL/__test/sym_barrier" >/dev/null
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r2" \
+        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-B" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
+        bash "$BACKLOG" -C "$PROJ" claim 51 >/dev/null 2>&1 & p1=$!
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
+        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-A" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
+        bash "$BACKLOG" -C "$PROJ" claim 51 >/dev/null 2>&1 & p2=$!
+    set +e
+    wait "$p1"; r1=$?; wait "$p2"; r2=$?
+    set -e
+    st51="$(run_bl -C "$PROJ" show 51 --json)"
+    # Winner must match the FIRST comment after "Unblocked", never stale pre-block claim!
+    expected_winner="$(jq -r '
+        .comments as $c
+        | ([range(0;$c|length) | select($c[.].body == "Unblocked")] | last) as $u
+        | $c[$u+1].body | sub("^Claimed by:\n"; "") | sub("\n$"; "")
+    ' <<<"$st51")"
+    actual_winner="$(jq -r '.claimants[0] // ""' <<<"$st51")"
+    if ! { { [ "$r1" = 0 ] && [ "$r2" = 7 ]; } || { [ "$r1" = 7 ] && [ "$r2" = 0 ]; }; } \
+        || [ "$actual_winner" != "$expected_winner" ] \
+        || ! jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$st51" >/dev/null; then
+        f4c_fails=$((f4c_fails + 1))
+        printf '  3c iter %d failed: r=(%d,%d) exp=%s act=%s\n' "$iter" "$r1" "$r2" "$expected_winner" "$actual_winner" >&2
+    fi
+done
+assert_eq "F4: 20x randomized block + bare unblock + 2-claimant races had 0 stale wins" "$f4c_fails" "0"
+
+COMMA_AGENT='Smith, "Alice" 日本語'
+f4d_fails=0
+for iter in $(seq 1 20); do
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":52}' "$BASE_URL/__test/reset_issue" >/dev/null
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+        -d '{"number":52,"count":2,"delay_label_for":{},"rand_jitter_ms":20}' \
+        "$BASE_URL/__test/sym_barrier" >/dev/null
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
+        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-B" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
+        bash "$BACKLOG" -C "$PROJ" claim 52 >/dev/null 2>&1 & p1=$!
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r2" \
+        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="$COMMA_AGENT" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
+        bash "$BACKLOG" -C "$PROJ" claim 52 >/dev/null 2>&1 & p2=$!
+    set +e
+    wait "$p1"; r1=$?; wait "$p2"; r2=$?
+    set -e
+    st52="$(run_bl -C "$PROJ" show 52 --json)"
+    has_unmangled="$(jq -e --arg nm "$COMMA_AGENT" 'any(.comments[]; .body == ("Claimed by:\n" + $nm))' <<<"$st52" >/dev/null && echo 1 || echo 0)"
+    if ! { { [ "$r1" = 0 ] && [ "$r2" = 7 ]; } || { [ "$r1" = 7 ] && [ "$r2" = 0 ]; }; } \
+        || [ "$has_unmangled" != 1 ] \
+        || ! jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$st52" >/dev/null; then
+        f4d_fails=$((f4d_fails + 1))
+        printf '  3d iter %d failed: r=(%d,%d) unmangled=%s state=%s\n' "$iter" "$r1" "$r2" "$has_unmangled" "$(jq -c '{stands,claimants}' <<<"$st52")" >&2
+    fi
+done
+assert_eq "F4: 20x randomized comma/quotes/unicode claimant races had 0 failures" "$f4d_fails" "0"
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":52,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' "$BASE_URL/__test/sym_barrier" >/dev/null
+
+# F5: release by non-claimant succeeds AND prints whose claim it removed
+BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 3 --to "agent-owner" >/dev/null
+rel_non="$(run_bl -C "$PROJ" release 3)"
+assert_eq "F5: release by non-claimant prints whose claim was removed" "$rel_non" "#3 released (was: agent-owner): back in the queue"
+
+# Clean up synthetic race issues 50/51/52 before next test
+for rnum in 50 51 52; do
+    run_bl -C "$PROJ" "done" "$rnum" "race cleanup" >/dev/null
+done
+
+# One-sided race injection on `next`: #5 (lowest queued P2) loses to remote claimant, backs off and claims #1 (P3)
+# First claim #3 so only #5 (P2), #4 (P3), #1 (P3), #2 (P3) are queued; race #5 -> next claims #1!
+BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 3 >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"repo":"alice/demo","number":5,"claimant":"remote@host9"}' \
     "$BASE_URL/__test/race" >/dev/null
 next_out="$(run_bl -C "$PROJ" next 2>"$T/next.err")"
-assert_contains "next backed off raced #2 and claimed #5" "$next_out" "#5  Clean Title"
+assert_eq "next backed off raced #5 and claimed #1" "$(printf '%s\n' "$next_out" | head -n 1)" "#1  After empty label  [P3 in hand]"
 
 # Release, done, drop, reopen
-assert_eq "release #5" "$(run_bl -C "$PROJ" release 5)" "#5 released: back in the queue"
+assert_eq "release #1 prints removed claimant" "$(run_bl -C "$PROJ" release 1)" "#1 released (was: alice@testbox): back in the queue"
 assert_eq "done #1" "$(run_bl -C "$PROJ" "done" 1 "Landed in abc123")" "#1 done"
 assert_eq "drop #3" "$(run_bl -C "$PROJ" drop 3 "Superseded")" "#3 dropped"
 assert_eq "reopen #3" "$(run_bl -C "$PROJ" reopen 3 "Needed again")" "#3 reopened: back in the queue"
@@ -1330,12 +1709,28 @@ assert_contains "forgejo-setup --dry-run prints enable-linger" "$dry_out" "login
 if [ ! -e "$SETUP_CFG/containers/systemd/forgejo.container" ]; then ok "--dry-run created no unit"; else bad "--dry-run" "created unit"; fi
 if [ ! -s "$PODMAN_LOG" ]; then ok "--dry-run ran no podman commands"; else bad "--dry-run ran podman" "$(cat "$PODMAN_LOG")"; fi
 
-# L5: refuses wildcard 0.0.0.0 / ::, warns on non-loopback, requires --yes non-interactively
-set +e
-w0_out="$(run_setup --bind 0.0.0.0 --port 3000 --user alice 2>&1)"; rc=$?
-set -e
-assert_eq "L5: --bind 0.0.0.0 refused (exits 2)" "$rc" "2"
-assert_contains "L5: wildcard refusal clear" "$w0_out" "wildcard"
+# F1 / L5: refuses ALL wildcard forms (0.0.0.0, ::, ::0, 0:0::0), refuses non-IP hostnames,
+#          recognizes IPv6 loopback (::1, 0:0:0:0:0:0:0:1), warns on non-loopback + requires --yes
+for wc_addr in "0.0.0.0" "::" "::0" "0:0::0"; do
+    set +e
+    w0_out="$(run_setup --bind "$wc_addr" --port 3000 --user alice 2>&1)"; rc=$?
+    set -e
+    assert_eq "F1/L5: --bind $wc_addr refused (exits 2)" "$rc" "2"
+    assert_contains "F1/L5: wildcard refusal clear for $wc_addr" "$w0_out" "wildcard"
+done
+
+for bad_bind in "127.0.0.1.evil.example" "localhost" "forgejo.example" "0177.0.0.1"; do
+    set +e
+    bb_out="$(run_setup --bind "$bad_bind" --port 3000 --user alice 2>&1)"; rc=$?
+    set -e
+    assert_eq "F1: --bind $bad_bind refused as non-IP literal (exits 2)" "$rc" "2"
+    assert_contains "F1: --bind $bad_bind says IP literal" "$bb_out" "IPv4 or IPv6 literal"
+done
+
+for lo6 in "::1" "0:0:0:0:0:0:0:1"; do
+    lo6_out="$(run_setup --dry-run --bind "$lo6" --port 3000 --user alice 2>&1)"
+    assert_not_contains "F1: --bind $lo6 recognized as loopback (no non-loopback warning)" "$lo6_out" "warning: binding Forgejo to non-loopback"
+done
 
 set +e
 nl_out="$(run_setup --bind 192.0.2.10 --port 3000 --user alice 2>&1 </dev/null)"; rc=$?
@@ -1502,7 +1897,7 @@ assert_contains "M3: forgejo-setup --dry-run works under env -i (USER unset)" "$
 envi_bl="$(env -i PATH="/usr/bin:/bin" HOME="$ENVI_HOME" bash "$BACKLOG" -C "$PROJ" status --offline 2>&1)"
 assert_contains "M3: backlog status works under env -i (USER unset)" "$envi_bl" "enabled: yes"
 envi_fr="$(env -i PATH="/usr/bin:/bin" HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" BACKLOG_ALLOW_HTTP=1 bash "$FORGEJO_REPO" check brand-new-repo 2>&1)"
-assert_contains "M3: forgejo-repo works under env -i (USER unset)" "$envi_fr" "/alice/brand-new-repo.git"
+assert_eq "M3: forgejo-repo works under env -i (USER unset)" "$envi_fr" "$BASE_URL/alice/brand-new-repo.git"
 envi_hook="$(cd "$PROJ" && env -i PATH="/usr/bin:/bin" HOME="$ENVI_HOME" bash "$SESSION_HOOK")"
 assert_contains "M3: session-start.sh works under env -i (USER unset)" "$envi_hook" "SessionStart"
 
@@ -1535,7 +1930,8 @@ else
 fi
 
 priv_hits="$(grep -rnE '(^|[^0-9])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])\.[0-9]{1,3}\.[0-9]{1,3})|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+' \
-    "$REPO/skills/backlog" "$REPO/hooks/session-start.sh" || true)"
+    "$REPO/skills/backlog" "$REPO/hooks/session-start.sh" \
+    | grep -vE 'IPv4Network\("(10\.0\.0\.0/8|172\.16\.0\.0/12|192\.168\.0\.0/16)"\)' || true)"
 if [ -n "$priv_hits" ]; then
     bad "no private IPs, home paths, or private config in skill files" "$priv_hits"
 else

@@ -275,7 +275,8 @@ BIND="${BIND%]}"
 valid_user "$ADMIN_USER" || usage_err "invalid username: $ADMIN_USER"
 [ -n "$ADMIN_EMAIL" ] || ADMIN_EMAIL="${ADMIN_USER}@localhost.invalid"
 valid_email "$ADMIN_EMAIL" || usage_err "invalid email: $ADMIN_EMAIL"
-[[ "$POLL_TIMEOUT" =~ ^[0-9]+$ ]] && [ "$POLL_TIMEOUT" -ge 1 ] || usage_err "invalid --poll-timeout: $POLL_TIMEOUT"
+[[ "$POLL_TIMEOUT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$POLL_TIMEOUT" -ge 1 ] && [ "$POLL_TIMEOUT" -le 86400 ] || usage_err "invalid --poll-timeout: $POLL_TIMEOUT (must be 1-86400)"
+[[ "$POLL_INTERVAL" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$POLL_INTERVAL" -ge 1 ] && [ "$POLL_INTERVAL" -le 300 ] || usage_err "invalid FORGEJO_POLL_INTERVAL: $POLL_INTERVAL (must be 1-300)"
 
 if [[ "$BIND" == *:* ]]; then
     URL_HOST="[$BIND]"

@@ -198,11 +198,39 @@ resolve_token_file() {
 }
 resolve_token_file
 
+validate_int_range() {
+    local LC_ALL=C var="$1" val="$2" min="$3" max="$4"
+    [[ "$val" =~ ^(0|[1-9][0-9]{0,5})$ ]] \
+        || die_code "$EXIT_USAGE" "$var must be a plain decimal integer in ${min}..${max} (got '$val')"
+    if [ "$val" -lt "$min" ] || [ "$val" -gt "$max" ]; then
+        die_code "$EXIT_USAGE" "$var must be in ${min}..${max} (got '$val')"
+    fi
+}
+
+validate_settle_sec() {
+    local LC_ALL=C var="$1" val="$2" int_part="" frac_part=""
+    [[ "$val" =~ ^(0|[1-9][0-9]{0,1})(\.[0-9]{1,3})?$ ]] \
+        || die_code "$EXIT_USAGE" "$var must be a plain non-negative decimal in 0..60 (got '$val')"
+    int_part="${val%%.*}"
+    frac_part=""
+    [[ "$val" == *.* ]] && frac_part="${val#*.}"
+    if [ "$int_part" -gt 60 ] || { [ "$int_part" -eq 60 ] && [ -n "$frac_part" ] && [[ "$frac_part" =~ [1-9] ]]; }; then
+        die_code "$EXIT_USAGE" "$var must be in 0..60 (got '$val')"
+    fi
+}
+
 CONNECT_TIMEOUT="${BACKLOG_CONNECT_TIMEOUT:-5}"
 MAX_TIME="${BACKLOG_MAX_TIME:-30}"
 GIT_TIMEOUT="${BACKLOG_GIT_TIMEOUT:-60}"
 CLAIM_STALE_SEC="${BACKLOG_CLAIM_STALE_SEC:-30}"
-[[ "$CLAIM_STALE_SEC" =~ ^[0-9]+$ ]] || die_code "$EXIT_USAGE" "BACKLOG_CLAIM_STALE_SEC must be a non-negative integer"
+CLAIM_SETTLE="${BACKLOG_CLAIM_SETTLE:-0.05}"
+CLAIM_LOCK_WAIT="${BACKLOG_CLAIM_LOCK_WAIT:-15}"
+validate_int_range BACKLOG_CONNECT_TIMEOUT "$CONNECT_TIMEOUT" 1 300
+validate_int_range BACKLOG_MAX_TIME "$MAX_TIME" 1 3600
+validate_int_range BACKLOG_GIT_TIMEOUT "$GIT_TIMEOUT" 1 3600
+validate_int_range BACKLOG_CLAIM_STALE_SEC "$CLAIM_STALE_SEC" 1 86400
+validate_settle_sec BACKLOG_CLAIM_SETTLE "$CLAIM_SETTLE"
+validate_int_range BACKLOG_CLAIM_LOCK_WAIT "$CLAIM_LOCK_WAIT" 0 3600
 CLAIMANT_COLOR="1d76db"
 CLAIMANT_DESC="${BACKLOG_CLAIMANT_DESC:-claimant}"
 CLAIMANT_JSON_KEY="${BACKLOG_CLAIMANT_JSON_KEY:-}"
@@ -741,7 +769,7 @@ acquire_claim_lock() {
     fi
     key="$(sha256_str "$BASE/$REPO" | cut -c1-16)"
     lock_file="$lock_dir/forgejo-backlog-${key}.lock"
-    wait_s="${BACKLOG_CLAIM_LOCK_WAIT:-15}"
+    wait_s="$CLAIM_LOCK_WAIT"
     install_cleanup_traps
     old_umask="$(umask)"
     umask 077
@@ -765,6 +793,7 @@ check_token_perms() {
     else
         die_code "$EXIT_UNAUTH" "could not check permissions on token file $f"
     fi
+    [[ "$mode" =~ ^[0-7]{1,4}$ ]] || die_code "$EXIT_UNAUTH" "could not parse permissions '$mode' on token file $f"
     if [ $(( 8#$mode & 8#077 )) -ne 0 ]; then
         die_code "$EXIT_UNAUTH" "refusing token file $f (mode $mode): must not be group- or world-readable (run chmod 600 $f)"
     fi
@@ -1327,7 +1356,7 @@ cmd_status() {
         mode="$(stat -L -c '%a' "$TOKEN_FILE" 2>/dev/null || stat -L -f '%Lp' "$TOKEN_FILE" 2>/dev/null || echo '?')"
         if [ ! -r "$TOKEN_FILE" ]; then
             tok_state="unreadable ($TOKEN_FILE)"
-        elif [ "$mode" != "?" ] && [ $(( 8#$mode & 8#077 )) -ne 0 ]; then
+        elif [[ "$mode" =~ ^[0-7]{1,4}$ ]] && [ $(( 8#$mode & 8#077 )) -ne 0 ]; then
             tok_state="insecure mode $mode ($TOKEN_FILE; run chmod 600)"
         else
             tok_bytes="$(tr -d '[:space:]' < "$TOKEN_FILE" | wc -c)"
@@ -2455,9 +2484,16 @@ decide_claim() {
 
 # Step 6 post-label verification: confirm no epoch marker > my_cid appeared,
 # issue is still open & unblocked, and claim did not stall past half_stale
-# between Step 4 and Step 6. When aborting, computes exactly which labels are
-# safe to remove without disturbing another live claimant (same-name safe).
-# Outputs JSON: {"status":"OK"|"ABORT","reason":"...","keep_ih":bool,"drop_names":[...]}
+# between Step 4 and Step 6.
+# - When OK (confirmed winner): computes `stale_ids` — claimant label IDs on the
+#   issue belonging to no live current-epoch claim (self-healing leftovers from
+#   interrupted undos; only the confirmed winner runs this, preserving I3).
+# - When ABORT: if ANY claim comment of a newer epoch exists (after an epoch
+#   marker > my_cid), returns `keep_ih: true, drop_names: []` so the aborting
+#   process touches ZERO labels (they belong to the newer epoch). Otherwise
+#   returns only `my_names` that are BOTH present in the fresh read AND not
+#   owned by another live claimant.
+# Outputs JSON: {"status":"OK"|"ABORT","reason":"...","keep_ih":bool,"drop_names":[...],"stale_ids":[...]}
 verify_claim_win() {
     local comments_json="$1" issue_json="$2" my_cid="$3" my_ctime="$4" http_date="$5" stale_sec="$6" half_stale="$7" my_names_json="$8"
     LC_ALL=C jq -cn \
@@ -2475,7 +2511,8 @@ verify_claim_win() {
         | (any($ilbls[]; .name == "in hand")) as $has_ih
         | (any($ilbls[]; .name == "blocked")) as $is_blocked
         | (($issue.state // "open") != "open") as $is_closed
-        | ([ $ilbls[] | select(.description == $cdesc) | .name ]) as $active
+        | ([ $ilbls[] | select(.description == $cdesc) ]) as $active_objs
+        | ([ $active_objs[] | .name ]) as $active
         | ($comments | sort_by(.id | tonumber)) as $sorted
         | ([ ($http_date | parse_http_date), ($my_ctime | parse_ts), ($sorted[] | (.created_at | parse_ts)) ]
            | map(select(. != null))
@@ -2485,6 +2522,7 @@ verify_claim_win() {
         | ([ $sorted[] | select((.body | is_epoch_marker) and ((.id | tonumber) > $my_cid)) ] | length > 0) as $epoch_after_me
         | ([ range(0; $sorted | length) as $i | select($sorted[$i].body | is_epoch_marker) | $i ] | last // -1) as $reset_idx
         | ($sorted[($reset_idx + 1):]) as $epoch
+        | ($epoch_after_me and ([ $epoch[] | select((.body | claim_names | length) > 0) ] | length > 0)) as $has_newer_epoch_claim
         | ([ $epoch[]
              | . as $cm
              | ($cm.id | tonumber) as $cid
@@ -2497,25 +2535,37 @@ verify_claim_win() {
                ) as $age
              | select($backed or ($age <= $stale))
              | $names[]
-           ] + [ $active[] | select(. as $a | ($my_names | index($a)) == null) ] | unique) as $other_live
+           ] | unique) as $other_epoch_live
+        | (($other_epoch_live + [ $active[] | select(. as $a | ($my_names | index($a)) == null) ]) | unique) as $other_live
         | (if $epoch_after_me then "released or changed during claim"
            elif $is_closed then "issue closed during claim"
            elif $is_blocked then "issue blocked during claim"
            elif $my_age > $half_stale then "claim stalled past safety window"
            else "" end) as $abort_reason
         | if $abort_reason == "" then
-            {status: "OK", reason: "", keep_ih: true, drop_names: []}
+            (($my_names + $other_epoch_live) | unique) as $keep_names
+            | {
+                status: "OK",
+                reason: "",
+                keep_ih: true,
+                drop_names: [],
+                stale_ids: [ $active_objs[] | select(.name as $nm | ($keep_names | index($nm)) == null) | .id ]
+              }
+          elif $has_newer_epoch_claim then
+            {status: "ABORT", reason: $abort_reason, keep_ih: true, drop_names: [], stale_ids: []}
           else
             {
               status: "ABORT",
               reason: $abort_reason,
               keep_ih: (($other_live | length) > 0),
-              drop_names: [ $my_names[] | select(. as $m | ($other_live | index($m)) == null) ]
+              drop_names: [ $my_names[] | select((. as $m | ($active | index($m)) != null) and (. as $m | ($other_live | index($m)) == null)) ],
+              stale_ids: []
             }
           end'
 }
 
-# Claim issue N. Returns 0 on success, 2 on conflict / concurrent race loss
+# Claim issue N. Signature: claim_it N [allow_reassign=0|1]
+# Returns 0 on success, 2 on conflict / concurrent race loss
 # (caller handles retry on `next` or EXIT_CONFLICT on `claim`).
 #
 # INVARIANTS:
@@ -2529,8 +2579,10 @@ verify_claim_win() {
 #       claim/next (single combined POST attaches `in hand` + claimant together).
 #
 # PROTOCOL (claim N):
-#   1. Read issue. If already `in hand` (and no explicit --to), exit 7 at once,
-#      touching nothing.
+#   1. Read issue. If already `in hand` and allow_reassign != 1, exit 7 at once,
+#      touching nothing (`next` always passes allow_reassign=0 so it never
+#      reassigns). Explicit `claim N --to` re-reads after its POST and backs
+#      off (exit 7, removing labels it added) if an epoch marker appeared.
 #   2. Post claim comment `<!-- backlog:claim -->\nClaimed by:\n<TO...>`;
 #      remember its id C and server created_at T. (Zero labels touched yet.)
 #   3. Sleep BACKLOG_CLAIM_SETTLE. Re-read issue + comments + HTTP Date header.
@@ -2542,15 +2594,18 @@ verify_claim_win() {
 #      - own claim age > half of BACKLOG_CLAIM_STALE_SEC (server time) -> lose.
 #   5. Lose = delete comment C (best-effort; 403/404 ignored), return 2 (exit 7).
 #   6. Win = one combined POST adding `in hand` + claimant label(s), then
-#      re-read once: if an epoch marker > C appeared, issue closed/blocked, or
-#      claim stalled past half_stale before POST committed, undo only labels
-#      not owned by another live claimant (deleting `in hand` first), delete C,
-#      and return 2 (exit 7); otherwise return 0.
+#      re-read once:
+#      - if OK (confirmed winner): mop up any stale claimant labels on the issue
+#        that belong to no live current-epoch claim, then return 0.
+#      - if ABORT (epoch marker > C, closed/blocked, or stalled > half_stale):
+#        if a newer-epoch claim exists, touch NO labels; otherwise delete only
+#        labels we added that are still present in the fresh read (deleting
+#        `in hand` first), delete C, and return 2 (exit 7).
 RACE_WINNER=""
 RACE_ALREADY_HELD=0
 claim_it() {
-    local n="$1" it name id keep other cid my_cid="" my_ctime="" in_hand_id=""
-    local post_ids=() added_claimant_ids=() claim_body=""
+    local n="$1" allow_reassign="${2:-0}" it name id keep other cid my_cid="" my_ctime="" in_hand_id=""
+    local post_ids=() added_claimant_ids=() newly_added_names=() claim_body=""
     RACE_WINNER=""
     RACE_ALREADY_HELD=0
 
@@ -2562,22 +2617,64 @@ claim_it() {
     has_label "$it" blocked && die "#$n is blocked: unblock it first"
 
     if has_label "$it" "in hand"; then
-        if [ "$EXPLICIT_TO" = 0 ]; then
+        if [ "$allow_reassign" != 1 ]; then
             local cur_who
             cur_who="$(claimants_of "$it" | cut -f2 | awk 'NR>1{printf "; "} {printf "%s", $0}' || true)"
             RACE_WINNER="$(clean_single_line "$cur_who")"
             RACE_ALREADY_HELD=1
             return 2
         fi
-        # Explicit --to reassignment / --also on an already in-hand issue:
-        # add new claimant(s) BEFORE removing old ones so `in hand` never has 0 claimants.
+        # Explicit `claim N --to` reassignment / `--also` on an already in-hand issue:
+        # record the latest epoch marker ID before writing, add new claimant(s), then
+        # re-read once and undo exactly the labels we added if the issue was
+        # released/blocked/closed under us.
+        local start_epoch_id="0" fresh_ra="" comments_ra="" ra_status="" ra_has_new_claim=""
+        api_all "/issues/$n/comments"
+        start_epoch_id="$(jq -rn --argjson comments "$API_ALL_JSON" "$JQ_CLAIM_DEFS"'
+            [ $comments[] | select(.body | is_epoch_marker) | (.id | tonumber) ] | max // 0')"
         for name in "${TO[@]}"; do
             ensure_claimant_id "$name"
             added_claimant_ids+=("$RESOLVED_CLAIMANT_ID")
+            if ! has_label "$it" "$name"; then
+                newly_added_names+=("$name")
+            fi
         done
         local post_ids_json
         post_ids_json="$(printf '%s\n' "${added_claimant_ids[@]}" | jq -sc '{labels: map(tonumber)}')"
         api POST "/issues/$n/labels" "$post_ids_json"
+
+        fetch_issue "$n"
+        fresh_ra="$ISSUE_JSON"
+        api_all "/issues/$n/comments"
+        comments_ra="$API_ALL_JSON"
+        ra_status="$(jq -rn --argjson comments "$comments_ra" --argjson issue "$fresh_ra" \
+            --argjson start_id "$start_epoch_id" "$JQ_CLAIM_DEFS"'
+            ($issue.labels // []) as $ilbls
+            | ($comments | sort_by(.id | tonumber)) as $sorted
+            | ([ $sorted[] | select((.body | is_epoch_marker) and ((.id | tonumber) > $start_id)) ] | length > 0) as $new_epoch
+            | ([ range(0; $sorted | length) as $i | select($sorted[$i].body | is_epoch_marker) | $i ] | last // -1) as $reset_idx
+            | ($sorted[($reset_idx + 1):]) as $epoch
+            | ($new_epoch and ([ $epoch[] | select((.body | claim_names | length) > 0) ] | length > 0)) as $has_new_claim
+            | (if $new_epoch or (($issue.state // "open") != "open") or (any($ilbls[]; .name == "blocked")) or (any($ilbls[]; .name == "in hand") | not)
+               then "ABORT\t" + (if $has_new_claim then "1" else "0" end)
+               else "OK\t0" end)')"
+        ra_has_new_claim="${ra_status#*$'\t'}"
+        ra_status="${ra_status%%$'\t'*}"
+        if [ "$ra_status" != "OK" ]; then
+            if [ "$ra_has_new_claim" != 1 ]; then
+                for name in "${newly_added_names[@]+"${newly_added_names[@]}"}"; do
+                    if has_label "$fresh_ra" "$name"; then
+                        id="${CLAIMANTS[$name]:-}"
+                        if valid_int_id "$id"; then
+                            api_raw DELETE "/repos/$REPO/issues/$n/labels/$id" "" 1 || true
+                        fi
+                    fi
+                done
+            fi
+            RACE_WINNER="released or changed during reassignment"
+            return 2
+        fi
+
         if [ "$ALSO" = 0 ]; then
             while IFS=$'\t' read -r id name; do
                 [ -n "$id" ] || continue
@@ -2597,7 +2694,7 @@ claim_it() {
     my_ctime="$LAST_COMMENT_CREATED_AT"
 
     # Step 3: Settle, then re-read issue + comments + server HTTP Date header.
-    local settle="${BACKLOG_CLAIM_SETTLE:-0.05}" half_stale=""
+    local settle="$CLAIM_SETTLE" half_stale=""
     local fresh="" comments_now="" srv_date="" decision_line="" decision="" reason=""
     if [ "$settle" != "0" ] && [ -n "$settle" ]; then
         sleep "$settle" 2>/dev/null || true
@@ -2648,16 +2745,18 @@ claim_it() {
     if [ "$ver_status" != "OK" ]; then
         ver_reason="$(jq -r '.reason' <<<"$ver_json")"
         keep_ih="$(jq -r '.keep_ih' <<<"$ver_json")"
-        # Delete `in hand` FIRST (only if no other live claimant holds it) so a crash
-        # during undo can never leave `in hand` with 0 claimants.
+        # Delete `in hand` FIRST (only if no other live claimant holds it and no
+        # newer-epoch claim exists and it is still present in fresh2).
         if [ "$keep_ih" != "true" ] && has_label "$fresh2" "in hand"; then
             api_raw DELETE "/repos/$REPO/issues/$n/labels/$in_hand_id" "" 1 || true
         fi
         while IFS= read -r name; do
             [ -n "$name" ] || continue
-            id="${CLAIMANTS[$name]:-}"
-            if valid_int_id "$id"; then
-                api_raw DELETE "/repos/$REPO/issues/$n/labels/$id" "" 1 || true
+            if has_label "$fresh2" "$name"; then
+                id="${CLAIMANTS[$name]:-}"
+                if valid_int_id "$id"; then
+                    api_raw DELETE "/repos/$REPO/issues/$n/labels/$id" "" 1 || true
+                fi
             fi
         done < <(jq -r '.drop_names[]' <<<"$ver_json")
         if valid_int_id "$my_cid"; then
@@ -2666,6 +2765,15 @@ claim_it() {
         RACE_WINNER="$(clean_single_line "$ver_reason")"
         return 2
     fi
+
+    # Confirmed winner self-healing: remove any stale claimant labels belonging
+    # to no live current-epoch claim (e.g. leftovers from an interrupted undo).
+    while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        if valid_int_id "$id"; then
+            api_raw DELETE "/repos/$REPO/issues/$n/labels/$id" "" 1 || true
+        fi
+    done < <(jq -r '.stale_ids[]' <<<"$ver_json")
 
     return 0
 }
@@ -2676,7 +2784,7 @@ cmd_claim() {
     claim_flags claim "$@"
     acquire_claim_lock
     load_labels
-    claim_it "$n" || rc=$?
+    claim_it "$n" "$EXPLICIT_TO" || rc=$?
     release_claim_lock
     if [ "$rc" -eq 2 ]; then
         if [ "$RACE_ALREADY_HELD" = 1 ]; then
@@ -2707,7 +2815,7 @@ cmd_next() {
             return 0
         fi
         rc=0
-        claim_it "$n" || rc=$?
+        claim_it "$n" 0 || rc=$?
         if [ "$rc" -eq 0 ]; then
             release_claim_lock
             cmd_show "$n"

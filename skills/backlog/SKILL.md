@@ -99,10 +99,20 @@ Run `bash "${CLAUDE_SKILL_DIR}/backlog" status --offline` (or `list`).
     comment can claim, release, or disturb a claim — this prevents collisions,
     not sabotage. Use a distinct `BACKLOG_AGENT` per agent. A claimant that
     stalls longer than half of `BACKLOG_CLAIM_STALE_SEC` before completing its
-    claim gives up cleanly (exits `7`) rather than risking a split brain. A
-    web-UI edit to a claim or epoch comment can remove a hidden HTML marker, and
-    a token that returns HTTP `403` on comment deletion leaves a loser's claim
-    comment until `BACKLOG_CLAIM_STALE_SEC` expires.
+    claim gives up cleanly (exits `7`) rather than risking a split brain.
+    Because Forgejo offers no compare-and-swap on labels, a narrow window
+    remains: a stalled Step-6 undo can remove the `in hand` label of a
+    newer-epoch winner with a different name, and a lost HTTP response after
+    the Step-6 label POST exits `4` (without retrying) while leaving the labels
+    attached on Forgejo. Run `backlog show N` to inspect who holds a task, and
+    run `backlog release N` then claim again to recover. If a server or proxy
+    omits or garbles the HTTP `Date` header, staleness falls back to the newest
+    comment timestamp (multi-racer stalls are still caught, though a lone
+    stalled claimant will not self-expire; a proxy `Date` far ahead of
+    Forgejo's clock fails closed with exit `7`). A web-UI edit to a claim or
+    epoch comment can remove a hidden HTML marker, and a token that returns
+    HTTP `403` on comment deletion leaves a loser's claim comment until
+    `BACKLOG_CLAIM_STALE_SEC` expires.
 - **Progress, blocking, and closing:**
   - `note N - <<'EOF' ... EOF` — add a progress comment.
   - `block N "QUESTION"` — waits on the user (clears `in hand` and claimants).

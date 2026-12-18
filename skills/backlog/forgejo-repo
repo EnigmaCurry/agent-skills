@@ -65,6 +65,7 @@ check_token_perms() {
     else
         die "could not check permissions on $f"
     fi
+    [[ "$mode" =~ ^[0-7]{1,4}$ ]] || die "could not parse permissions '$mode' on $f"
     if [ $(( 8#$mode & 8#077 )) -ne 0 ]; then
         die "refusing token file $f (mode $mode): must not be group- or world-readable (run chmod 600 $f)"
     fi
@@ -331,6 +332,19 @@ trap 'cleanup; exit 129' HUP
     tr -d '[:space:]' < "$token_file" > "$TMP/tok"
 ) 2>/dev/null
 
+CONNECT_TIMEOUT="${FORGEJO_CONNECT_TIMEOUT:-5}"
+MAX_TIME="${FORGEJO_MAX_TIME:-30}"
+validate_int_range() {
+    local LC_ALL=C var="$1" val="$2" min="$3" max="$4"
+    [[ "$val" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { printf '%s: %s must be a plain decimal integer in %s..%s (got %s)\n' "$PROG" "$var" "$min" "$max" "$val" >&2; exit 2; }
+    if [ "$val" -lt "$min" ] || [ "$val" -gt "$max" ]; then
+        printf '%s: %s must be in %s..%s (got %s)\n' "$PROG" "$var" "$min" "$max" "$val" >&2
+        exit 2
+    fi
+}
+validate_int_range FORGEJO_CONNECT_TIMEOUT "$CONNECT_TIMEOUT" 1 300
+validate_int_range FORGEJO_MAX_TIME "$MAX_TIME" 1 3600
+
 # api METHOD PATH [JSON_FILE]: sets API_CODE; response body goes to $TMP/body.
 API_CODE=""
 api() {
@@ -340,8 +354,8 @@ api() {
         --noproxy '*'
         --proto '=http,https'
         --max-redirs 0
-        --connect-timeout "${FORGEJO_CONNECT_TIMEOUT:-5}"
-        --max-time "${FORGEJO_MAX_TIME:-30}"
+        --connect-timeout "$CONNECT_TIMEOUT"
+        --max-time "$MAX_TIME"
         -o "$TMP/body" -w '%{http_code}'
         -X "$method"
         -H "@$TMP/auth"

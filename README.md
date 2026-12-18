@@ -103,7 +103,14 @@ among writers on a private repository (anyone who can comment can claim,
 release, or disturb a claim — it prevents collisions, not sabotage). Give each
 agent a distinct `BACKLOG_AGENT`; a claimant slower than half of
 `BACKLOG_CLAIM_STALE_SEC` gives up rather than risking a split brain, and
-web-UI edits to comments can strip hidden HTML markers.
+web-UI edits to comments can strip hidden HTML markers. Because Forgejo has no
+compare-and-swap on labels, a narrow window remains where a stalled Step-6 undo
+can remove a different-name newer winner's `in hand` label or a lost response
+to the Step-6 label POST leaves labels behind with exit `4`; run
+`backlog show N` to inspect who holds a task, and `backlog release N` then
+claim again to recover. If the HTTP `Date` header is missing or unparseable,
+staleness falls back to comment timestamps (lone stalled claims will not
+self-expire, and a skewed-ahead proxy `Date` fails closed).
 
 Needs `curl`, `jq`, and `bash` (plus `git` for push-to-create, `flock` for
 same-host claim serialization, and `podman` + `systemd --user` for

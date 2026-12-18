@@ -691,10 +691,18 @@ def run_scenario(backlog_script: str, work_root: str, spec: dict):
                         if len(ast.get("label_deletes", [])) > 0:
                             failures.append(f"I3 violated: Step-4 loser {aid} deleted labels {ast['label_deletes']}")
                     # Loser must not leave its own unique claimant label behind
-                    if agent_of[aid] not in winner_names and agent_of[aid] in snap["claimants"]:
-                        failures.append(
-                            f"I2 violated: loser {aid} ({agent_of[aid]}) left label on issue ({snap['claimants']})"
-                        )
+                    # (except under J2 when a newer-epoch claim already existed on Step-6 re-read,
+                    # in which case J2 requires the aborting process to touch ZERO labels).
+                    if expect_final != "j2_newer_epoch_preserved":
+                        if agent_of[aid] not in winner_names and agent_of[aid] in snap["claimants"]:
+                            failures.append(
+                                f"I2 violated: loser {aid} ({agent_of[aid]}) left label on issue ({snap['claimants']})"
+                            )
+                    else:
+                        if len(ast.get("label_deletes", [])) > 0:
+                            failures.append(
+                                f"J2 violated: loser {aid} deleted labels despite newer-epoch claim: {ast['label_deletes']}"
+                            )
 
             # Final state check
             if expect_final == "claim_or_clean":
@@ -728,6 +736,14 @@ def run_scenario(backlog_script: str, work_root: str, spec: dict):
                     wname = agent_of[winners[0]]
                     if snap["state"] != "open" or not snap["has_in_hand"] or snap["claimants"] != [wname]:
                         failures.append(f"expected backed claim by {wname}, got labels={snap['labels']}")
+
+            if expect_final == "j2_newer_epoch_preserved":
+                if len(winners) != 1:
+                    failures.append(f"expected exactly 1 winner, got {len(winners)} (rcs={rcs})")
+                else:
+                    wname = agent_of[winners[0]]
+                    if snap["state"] != "open" or not snap["has_in_hand"] or wname not in snap["claimants"]:
+                        failures.append(f"J2 newer-epoch winner {wname} not preserved: labels={snap['labels']}")
 
             if expect_final == "zero_winners_clean":
                 if len(winners) != 0:
@@ -896,7 +912,7 @@ def build_scenarios():
             "schedule": sched,
             "third_party_op": "release",
             "max_winners": 1,  # A MUST exit 7, FUP MUST exit 0 -> exactly 1 winner!
-            "expect_final": "exact_one_winner",
+            "expect_final": "j2_newer_epoch_preserved" if idx == 1 else "exact_one_winner",
         })
 
     # 5. Stalling racer (> half_stale=+16s AND > STALE_SEC=+35s) at EACH step boundary

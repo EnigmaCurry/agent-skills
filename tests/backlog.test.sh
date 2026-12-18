@@ -10,6 +10,7 @@
 set -euo pipefail
 
 REPO="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+ORIG_PATH="$PATH"
 BACKLOG="$REPO/skills/backlog/backlog"
 FORGEJO_REPO="$REPO/skills/backlog/forgejo-repo"
 FORGEJO_SETUP="$REPO/skills/backlog/forgejo-setup"
@@ -1554,112 +1555,36 @@ else
 fi
 assert_eq "unblock #3 returns to queue" "$(run_bl -C "$PROJ" unblock 3 "Use 3000")" "#3 unblocked: back in the queue"
 
-# F4 / M5: 20x randomized stress tests for:
-#   (a) 3-claimant delayed-label race (checker 3a),
-#   (b) block + bare unblock + 2-claimant race (checker 3c),
-#   (c) comma-space + quotes + unicode claimant race (checker 3d).
-mkdir -p "$T/rt-r1" "$T/rt-r2" "$T/rt-r3"
-chmod 700 "$T/rt-r1" "$T/rt-r2" "$T/rt-r3"
+# Deterministic exhaustive interleaving harness (replaces randomized 20x loops):
+# Runs real `skills/backlog/backlog` subprocesses across 559 deterministic orderings
+# covering 2 & 3 racers (distinct + same-name), delayed W1, third-party release/block/done
+# at every step, stalling (> half_stale & > STALE_SEC) at every step, SIGKILL at every
+# step, HTTP 403 comment deletes, and unprewarmed labels, asserting I1-I4 on every ordering.
+set +e
+interleave_out="$(PATH="$ORIG_PATH" python3 "$REPO/tests/claim_interleave.py" "$BACKLOG" 2>&1)"; interleave_rc=$?
+set -e
+printf '  %s\n' "$interleave_out"
+if [ "$interleave_rc" -eq 0 ] && grep -q 'failed=0 ' <<<"$interleave_out"; then
+    ok "I1-I4: deterministic exhaustive interleaving harness ($(grep -oE 'total=[0-9]+' <<<"$interleave_out"))"
+else
+    bad "I1-I4: deterministic exhaustive interleaving harness failed (rc=$interleave_rc)" "$interleave_out"
+fi
 
-# Pre-warm claimant labels so all 20 iterations hit the exact comment/label race path cleanly
-curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":50}' "$BASE_URL/__test/reset_issue" >/dev/null
-
-f4a_fails=0
-for iter in $(seq 1 20); do
-    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":50}' "$BASE_URL/__test/reset_issue" >/dev/null
-    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
-        -d '{"number":50,"count":3,"delay_label_for":{"agent-A":0.10},"rand_jitter_ms":20}' \
-        "$BASE_URL/__test/sym_barrier" >/dev/null
-    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
-        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-A" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
-        bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p1=$!
-    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r2" \
-        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-B" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
-        bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p2=$!
-    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r3" \
-        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-C" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
-        bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p3=$!
-    set +e
-    wait "$p1"; r1=$?; wait "$p2"; r2=$?; wait "$p3"; r3=$?
-    set -e
-    wins=0; losses=0
-    for r in "$r1" "$r2" "$r3"; do
-        [ "$r" = 0 ] && wins=$((wins + 1))
-        [ "$r" = 7 ] && losses=$((losses + 1))
-    done
-    st50="$(run_bl -C "$PROJ" show 50 --json)"
-    if [ "$wins" -ne 1 ] || [ "$losses" -ne 2 ] || ! jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$st50" >/dev/null; then
-        f4a_fails=$((f4a_fails + 1))
-        printf '  iter %d failed: r=(%d,%d,%d) state=%s\n' "$iter" "$r1" "$r2" "$r3" "$(jq -c '{stands,claimants}' <<<"$st50")" >&2
-    fi
-done
-assert_eq "F4: 20x randomized 3-claimant delayed-label races had 0 split-brains" "$f4a_fails" "0"
-
-f4c_fails=0
-for iter in $(seq 1 20); do
-    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":51}' "$BASE_URL/__test/reset_issue" >/dev/null
-    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":51,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' "$BASE_URL/__test/sym_barrier" >/dev/null
-    BACKLOG_AGENT="agent-A" BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 51 >/dev/null
-    BACKLOG_AGENT="agent-A" run_bl -C "$PROJ" block 51 "Need input" >/dev/null
-    BACKLOG_AGENT="agent-A" run_bl -C "$PROJ" unblock 51 >/dev/null
-    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
-        -d '{"number":51,"count":2,"delay_label_for":{},"rand_jitter_ms":20}' \
-        "$BASE_URL/__test/sym_barrier" >/dev/null
-    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r2" \
-        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-B" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
-        bash "$BACKLOG" -C "$PROJ" claim 51 >/dev/null 2>&1 & p1=$!
-    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
-        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-A" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
-        bash "$BACKLOG" -C "$PROJ" claim 51 >/dev/null 2>&1 & p2=$!
-    set +e
-    wait "$p1"; r1=$?; wait "$p2"; r2=$?
-    set -e
-    st51="$(run_bl -C "$PROJ" show 51 --json)"
-    # Winner must match the FIRST comment after bare unblock marker, never stale pre-block claim!
-    expected_winner="$(jq -r '
-        .comments as $c
-        | ([range(0;$c|length) | select($c[.].body | startswith("<!-- backlog:epoch unblock -->"))] | last) as $u
-        | $c[$u+1].body | sub("^<!-- backlog:claim -->\nClaimed by:\n"; "") | sub("\n$"; "")
-    ' <<<"$st51")"
-    actual_winner="$(jq -r '.claimants[0] // ""' <<<"$st51")"
-    if ! { { [ "$r1" = 0 ] && [ "$r2" = 7 ]; } || { [ "$r1" = 7 ] && [ "$r2" = 0 ]; }; } \
-        || [ "$actual_winner" != "$expected_winner" ] \
-        || ! jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$st51" >/dev/null; then
-        f4c_fails=$((f4c_fails + 1))
-        printf '  3c iter %d failed: r=(%d,%d) exp=%s act=%s\n' "$iter" "$r1" "$r2" "$expected_winner" "$actual_winner" >&2
-    fi
-done
-assert_eq "F4: 20x randomized block + bare unblock + 2-claimant races had 0 stale wins" "$f4c_fails" "0"
+# Deterministic block + bare unblock epoch reset check + comma/quotes/unicode claimant check
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":51}' "$BASE_URL/__test/reset_issue" >/dev/null
+BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 51 --to "agent-A" >/dev/null
+run_bl -C "$PROJ" block 51 "Need input" >/dev/null
+run_bl -C "$PROJ" unblock 51 >/dev/null
+BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 51 --to "agent-B" >/dev/null
+st51="$(run_bl -C "$PROJ" show 51 --json)"
+if jq -e '.stands == "in hand" and .claimants == ["agent-B"]' <<<"$st51" >/dev/null; then
+    ok "F4: block + bare unblock ends epoch so agent-B claims cleanly"
+else
+    bad "F4: block + bare unblock" "$st51"
+fi
 
 COMMA_AGENT='Smith, "Alice" 日本語'
-f4d_fails=0
-for iter in $(seq 1 20); do
-    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":52}' "$BASE_URL/__test/reset_issue" >/dev/null
-    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
-        -d '{"number":52,"count":2,"delay_label_for":{},"rand_jitter_ms":20}' \
-        "$BASE_URL/__test/sym_barrier" >/dev/null
-    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
-        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="agent-B" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
-        bash "$BACKLOG" -C "$PROJ" claim 52 >/dev/null 2>&1 & p1=$!
-    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r2" \
-        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="$COMMA_AGENT" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
-        bash "$BACKLOG" -C "$PROJ" claim 52 >/dev/null 2>&1 & p2=$!
-    set +e
-    wait "$p1"; r1=$?; wait "$p2"; r2=$?
-    set -e
-    st52="$(run_bl -C "$PROJ" show 52 --json)"
-    w52="$(jq -r '.claimants[0] // ""' <<<"$st52")"
-    has_unmangled="$(jq -e --arg nm "$w52" 'any(.comments[]; .body == ("<!-- backlog:claim -->\nClaimed by:\n" + $nm))' <<<"$st52" >/dev/null && echo 1 || echo 0)"
-    if ! { { [ "$r1" = 0 ] && [ "$r2" = 7 ]; } || { [ "$r1" = 7 ] && [ "$r2" = 0 ]; }; } \
-        || [ "$has_unmangled" != 1 ] \
-        || ! jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$st52" >/dev/null; then
-        f4d_fails=$((f4d_fails + 1))
-        printf '  3d iter %d failed: r=(%d,%d) unmangled=%s state=%s\n' "$iter" "$r1" "$r2" "$has_unmangled" "$(jq -c '{stands,claimants}' <<<"$st52")" >&2
-    fi
-done
-assert_eq "F4: 20x randomized comma/quotes/unicode claimant races had 0 failures" "$f4d_fails" "0"
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":52}' "$BASE_URL/__test/reset_issue" >/dev/null
-curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":52,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' "$BASE_URL/__test/sym_barrier" >/dev/null
 BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 52 --to "$COMMA_AGENT" >/dev/null
 st52_solo="$(run_bl -C "$PROJ" show 52 --json)"
 if jq -e --arg nm "$COMMA_AGENT" '.claimants == [$nm] and any(.comments[]; .body == ("<!-- backlog:claim -->\nClaimed by:\n" + $nm))' <<<"$st52_solo" >/dev/null; then
@@ -1667,17 +1592,91 @@ if jq -e --arg nm "$COMMA_AGENT" '.claimants == [$nm] and any(.comments[]; .body
 else
     bad "F4: comma/quotes/unicode solo claim" "$st52_solo"
 fi
-curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":52,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' "$BASE_URL/__test/sym_barrier" >/dev/null
 
-# G2: Orphan claim scenarios (fresh crash, stale crash, release clearing orphan, crash + 2 live racers x20)
-# G2a: Fresh orphan crash comment (age 0s <= 30s) -> release clears it even when NOT `in hand` (exits 0)!
+# Named checker reproductions: G2-1, G2-2, G2-3 (plus orphan release & expiry checks)
+mkdir -p "$T/rt-r1" "$T/rt-r2" "$T/rt-r3"
+chmod 700 "$T/rt-r1" "$T/rt-r2" "$T/rt-r3"
+
+# G2-1: Slow live claimant (delayed beyond STALE_SEC) vs fast live racer -> NEVER 2 winners!
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":50}' "$BASE_URL/__test/reset_issue" >/dev/null
+HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
+    PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="slow-agent" BACKLOG_ALLOW_HTTP=1 \
+    BACKLOG_CLAIM_STALE_SEC=2 BACKLOG_CLAIM_SETTLE=5 \
+    bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p_slow=$!
+for _ in $(seq 1 60); do
+    if [ "$(run_bl -C "$PROJ" show 50 --json | jq '.comments | length')" -ge 1 ]; then break; fi
+    sleep 0.1
+done
+sleep 3.2
+HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r2" \
+    PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="fast-agent" BACKLOG_ALLOW_HTTP=1 \
+    BACKLOG_CLAIM_STALE_SEC=2 BACKLOG_CLAIM_SETTLE=0 \
+    bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p_fast=$!
+set +e
+wait "$p_slow"; r_slow=$?; wait "$p_fast"; r_fast=$?
+set -e
+st50_g21="$(run_bl -C "$PROJ" show 50 --json)"
+if [ "$r_slow" -eq 7 ] && [ "$r_fast" -eq 0 ] \
+    && jq -e '.stands == "in hand" and .claimants == ["fast-agent"]' <<<"$st50_g21" >/dev/null; then
+    ok "G2-1: slow live claimant stalled past STALE_SEC backs off cleanly while fast racer wins"
+else
+    bad "G2-1: slow vs fast racer failed (r_slow=$r_slow r_fast=$r_fast)" "$st50_g21"
+fi
+
+# G2-2: Third-party release mid-claim -> racer loses cleanly, NEVER leaves in hand with 0 claimants!
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":50}' "$BASE_URL/__test/reset_issue" >/dev/null
+HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
+    PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="racer-rel" BACKLOG_ALLOW_HTTP=1 \
+    BACKLOG_CLAIM_SETTLE=2.0 \
+    bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p_rel_racer=$!
+for _ in $(seq 1 60); do
+    if [ "$(run_bl -C "$PROJ" show 50 --json | jq '.comments | length')" -ge 1 ]; then break; fi
+    sleep 0.1
+done
+run_bl -C "$PROJ" release 50 >/dev/null
+set +e
+wait "$p_rel_racer"; r_rel_racer=$?
+set -e
+st50_g22="$(run_bl -C "$PROJ" show 50 --json)"
+if [ "$r_rel_racer" -eq 7 ] \
+    && jq -e '.stands == "queued" and (.claimants | length == 0) and (all(.all_labels[]; . != "in hand"))' <<<"$st50_g22" >/dev/null; then
+    ok "G2-2: third-party release during settle causes racer to back off without leaving in-hand/0-claimants"
+else
+    bad "G2-2: third-party release mid-claim failed (rc=$r_rel_racer)" "$st50_g22"
+fi
+
+# G2-3: Two concurrent racers with the SAME BACKLOG_AGENT -> exactly 1 winner, shared label survives intact!
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":50}' "$BASE_URL/__test/reset_issue" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":50,"count":2,"delay_label_for":{},"rand_jitter_ms":0}' \
+    "$BASE_URL/__test/sym_barrier" >/dev/null
+HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
+    PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="identical-bot" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.1 \
+    bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p_sn1=$!
+HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r2" \
+    PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="identical-bot" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.1 \
+    bash "$BACKLOG" -C "$PROJ" claim 50 >/dev/null 2>&1 & p_sn2=$!
+set +e
+wait "$p_sn1"; r_sn1=$?; wait "$p_sn2"; r_sn2=$?
+set -e
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":50,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' \
+    "$BASE_URL/__test/sym_barrier" >/dev/null
+st50_g23="$(run_bl -C "$PROJ" show 50 --json)"
+if { { [ "$r_sn1" -eq 0 ] && [ "$r_sn2" -eq 7 ]; } || { [ "$r_sn1" -eq 7 ] && [ "$r_sn2" -eq 0 ]; }; } \
+    && jq -e '.stands == "in hand" and .claimants == ["identical-bot"]' <<<"$st50_g23" >/dev/null; then
+    ok "G2-3: two concurrent racers with identical BACKLOG_AGENT yield 1 winner with intact label"
+else
+    bad "G2-3: same-name racers failed (r1=$r_sn1 r2=$r_sn2)" "$st50_g23"
+fi
+
+# G2 orphan release / fresh orphan backoff / stale orphan expiry checks
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
     -d '{"number":53,"age_sec":0,"body":"<!-- backlog:claim -->\nClaimed by:\ncrashed-agent-A"}' \
     "$BASE_URL/__test/inject_comment" >/dev/null
 rel_orp="$(run_bl -C "$PROJ" release 53)"
 assert_eq "G2: release clears orphan claim even when not in hand (exits 0)" "$rel_orp" "#53 released: cleared orphan claim (crashed-agent-A)"
-# Subsequent claim succeeds cleanly
 BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null
 st53_after="$(run_bl -C "$PROJ" show 53 --json)"
 if jq -e '.stands == "in hand" and .claimants == ["alice@testbox"]' <<<"$st53_after" >/dev/null; then
@@ -1686,11 +1685,9 @@ else
     bad "G2: claim after orphan release" "$st53_after"
 fi
 
-# G2b: Fresh orphan crash comment + live victim -> loser withdraws, deletes own comment, strips `in hand`,
-#      and retrying after expiry by the SAME agent wins cleanly!
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
-    -d '{"number":53,"age_sec":1,"body":"<!-- backlog:claim -->\nClaimed by:\ncrashed-fresh"}' \
+    -d '{"number":53,"age_sec":4,"body":"<!-- backlog:claim -->\nClaimed by:\ncrashed-fresh"}' \
     "$BASE_URL/__test/inject_comment" >/dev/null
 set +e
 BACKLOG_CLAIM_SETTLE=0.05 run_bl -C "$PROJ" claim 53 >/dev/null 2>&1; rc=$?
@@ -1702,7 +1699,7 @@ if jq -e '.stands == "queued" and (.claimants | length == 0) and (all(.all_label
 else
     bad "G2: fresh orphan left bad state" "$st53_fresh"
 fi
-BACKLOG_CLAIM_STALE_SEC=0 BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null
+BACKLOG_CLAIM_STALE_SEC=2 BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null
 st53_retry="$(run_bl -C "$PROJ" show 53 --json)"
 if jq -e '.stands == "in hand" and .claimants == ["alice@testbox"]' <<<"$st53_retry" >/dev/null; then
     ok "G2: same agent retrying after orphan expiry wins cleanly (no self-defeat)"
@@ -1710,7 +1707,6 @@ else
     bad "G2: same agent retry after orphan expiry" "$st53_retry"
 fi
 
-# G2c: Stale orphan crash comment (age 120s > BACKLOG_CLAIM_STALE_SEC=30, server timestamps) -> ignored, live racer wins!
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
     -d '{"number":53,"age_sec":120,"body":"<!-- backlog:claim -->\nClaimed by:\ncrashed-stale"}' \
@@ -1723,53 +1719,135 @@ else
     bad "G2: stale orphan blocked live claimant" "$st53_stale"
 fi
 
-# G2d: 20x randomized crash + 2 live racers (10 stale orphan + 10 fresh orphan) -> NEVER in hand with 0 claimants!
-g2_fails=0
-for iter in $(seq 1 20); do
-    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
-    if [ $((iter % 2)) -eq 0 ]; then
-        o_age=120
-    else
-        o_age=1
+# Named checker reproductions: G4-1, G4-2, G4-3
+# G4-1: Trailing newline `Released\n` via stdin refused (rc=2), active claim intact
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":53,"age_sec":0,"body":"<!-- backlog:claim -->\nClaimed by:\nactive-holder"}' \
+    "$BASE_URL/__test/inject_comment" >/dev/null
+set +e
+printf 'Released\n' | run_bl -C "$PROJ" note 53 - >/dev/null 2>&1; g41_note_rc=$?
+BACKLOG_AGENT="intruder" BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null 2>&1; g41_claim_rc=$?
+set -e
+assert_eq "G4-1: note('Released\\n') refused (exits 2)" "$g41_note_rc" "2"
+assert_eq "G4-1: intruder blocked after refused 'Released\\n' (exits 7)" "$g41_claim_rc" "7"
+
+# G4-2: Blank line + `Unblocked\n` via stdin refused (rc=2), active claim intact
+set +e
+printf '\nUnblocked\n' | run_bl -C "$PROJ" note 53 - >/dev/null 2>&1; g42_note_rc=$?
+BACKLOG_AGENT="intruder" BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null 2>&1; g42_claim_rc=$?
+set -e
+assert_eq "G4-2: note('\\nUnblocked\\n') refused (exits 2)" "$g42_note_rc" "2"
+assert_eq "G4-2: intruder blocked after refused '\\nUnblocked\\n' (exits 7)" "$g42_claim_rc" "7"
+
+# G4-3 / M-b: edit -s with multiline epoch marker cleans the Edited: comment to one line
+run_bl -C "$PROJ" edit 53 -s $'Renamed title\n<!-- backlog:epoch release -->' >/dev/null
+set +e
+BACKLOG_AGENT="intruder" BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null 2>&1; g43_claim_rc=$?
+set -e
+assert_eq "G4-3 / M-b: multiline edit -s cannot inject epoch marker (intruder exits 7)" "$g43_claim_rc" "7"
+# M-b: --to cannot smuggle a reserved backlog marker
+set +e
+to_mk_out="$(run_bl -C "$PROJ" claim 53 --to '<!-- backlog:epoch release -->' 2>&1)"; to_mk_rc=$?
+set -e
+assert_eq "M-b: claim --to refuses reserved backlog marker (exits 2)" "$to_mk_rc" "2"
+assert_contains "M-b: claim --to explains reserved marker" "$to_mk_out" "reserved backlog marker"
+
+# M-a: Property test over hostile/benign string corpus: refused(s) == would_be_recognized(s)
+# Extract the exact JQ_CLAIM_DEFS block from skills/backlog/backlog so recognizer and refuser
+# are tested directly against the single source of truth.
+JQ_CLAIM_EXTRACTED="$(awk '/^JQ_CLAIM_DEFS='\''/{flag=1; next} flag && /^'\''$/{flag=0; next} flag{print}' "$BACKLOG")"
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":53,"age_sec":0,"body":"<!-- backlog:claim -->\nClaimed by:\nactive-holder"}' \
+    "$BASE_URL/__test/inject_comment" >/dev/null
+
+ma_corpus=(
+    $'Released'
+    $'Released\n'
+    $'Released\r\n'
+    $'  Released  \n\n'
+    $'\nUnblocked\n'
+    $'Unblocked'
+    $'Released (was: alice)'
+    $'Released (was: alice)\n'
+    $'Released (cleared orphan claim: bob)\r\n'
+    $'Blocked, waiting on the user: need key'
+    $'Unblocked: key arrived\n'
+    $'Reopened: done -> queued'
+    $'Reopened: dropped -> queued: again\n'
+    $'<!-- backlog:epoch release -->'
+    $' <!-- backlog:epoch release --> '
+    $'<!-- backlog:epoch block -->\r\n'
+    $'hello\n<!-- backlog:epoch done -->\n'
+    $'<!-- backlog:epoch drop -->\nbody'
+    $'<!-- backlog:claim -->\nClaimed by:\nspoof'
+    $'<!-- backlog:claim -->\r\nClaimed by:\r\nspoof\r\n'
+    $'<!-- backlog:claim -->\nspoof'
+    $'Claimed by:\nspoof'
+    $'  Claimed by:  \n  spoof  \n'
+    $'Claimed by: spoof'
+    $'\nClaimed by: spoof\n'
+    $'<!-- backlog:claim -->'
+    $'Claimed by:'
+    $'Done: verified build'
+    $'Released v1.2 to staging'
+    $'Unblocked the pipeline'
+    $'Claimed by: alice\nsecond line of prose'
+    $'hello\n<!-- backlog:epoch release -->\nbye'
+    $'&lt;!-- backlog:epoch release --&gt;'
+    $'<!-- BACKLOG:EPOCH RELEASE -->'
+    $'\xe2\x80\x8b<!-- backlog:epoch release -->'
+    $'normal progress note with `backticks` and $(cmd)'
+)
+ma_mismatches=0
+for s in "${ma_corpus[@]}"; do
+    recog=0
+    if printf '%s' "$s" | jq -Rse "$JQ_CLAIM_EXTRACTED"' is_epoch_marker or (claim_names | length > 0)' >/dev/null 2>&1; then
+        recog=1
     fi
-    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
-        -d "{\"number\":53,\"age_sec\":$o_age,\"body\":\"<!-- backlog:claim -->\\nClaimed by:\\ncrashed-ghost\"}" \
-        "$BASE_URL/__test/inject_comment" >/dev/null
-    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
-        -d '{"number":53,"count":2,"delay_label_for":{},"rand_jitter_ms":20}' \
-        "$BASE_URL/__test/sym_barrier" >/dev/null
-    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
-        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="live-A" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
-        bash "$BACKLOG" -C "$PROJ" claim 53 >/dev/null 2>&1 & p1=$!
-    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r2" \
-        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="live-B" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
-        bash "$BACKLOG" -C "$PROJ" claim 53 >/dev/null 2>&1 & p2=$!
     set +e
-    wait "$p1"; r1=$?; wait "$p2"; r2=$?
+    printf '%s' "$s" | run_bl -C "$PROJ" note 53 - >/dev/null 2>&1; nrc=$?
     set -e
-    st53="$(run_bl -C "$PROJ" show 53 --json)"
-    if [ "$o_age" -eq 120 ]; then
-        if ! { { [ "$r1" = 0 ] && [ "$r2" = 7 ]; } || { [ "$r1" = 7 ] && [ "$r2" = 0 ]; }; } \
-            || ! jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$st53" >/dev/null; then
-            g2_fails=$((g2_fails + 1))
-            printf '  g2 stale iter %d failed: r=(%d,%d) state=%s\n' "$iter" "$r1" "$r2" "$(jq -c '{stands,claimants}' <<<"$st53")" >&2
-        fi
-    else
-        if [ "$r1" -ne 7 ] || [ "$r2" -ne 7 ] \
-            || ! jq -e '.stands == "queued" and (.claimants | length == 0) and (all(.all_labels[]; . != "in hand"))' <<<"$st53" >/dev/null; then
-            g2_fails=$((g2_fails + 1))
-            printf '  g2 fresh iter %d failed: r=(%d,%d) state=%s\n' "$iter" "$r1" "$r2" "$(jq -c '{stands,claimants,all_labels}' <<<"$st53")" >&2
-        fi
+    refused=0
+    [ "$nrc" -eq 2 ] && refused=1
+    if [ "$recog" -ne "$refused" ]; then
+        ma_mismatches=$((ma_mismatches + 1))
+        printf '  M-a mismatch: recog=%d refused=%d rc=%d str=%q\n' "$recog" "$refused" "$nrc" "$s" >&2
     fi
 done
-assert_eq "G2: 20x randomized crash + 2 live racers never left in-hand with 0 claimants" "$g2_fails" "0"
-curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' "$BASE_URL/__test/sym_barrier" >/dev/null
+assert_eq "M-a: property test (${#ma_corpus[@]} hostile/benign strings): refused == would_be_recognized" "$ma_mismatches" "0"
+# Verify none of the accepted notes in the corpus disturbed active-holder's claim!
+set +e
+BACKLOG_AGENT="intruder" BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null 2>&1; ma_intr_rc=$?
+set -e
+assert_eq "M-a: none of the accepted corpus strings disturbed active claim (intruder exits 7)" "$ma_intr_rc" "7"
+
+# M-c: Issue titles and bodies are NEVER parsed as claim or epoch markers
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":53,"age_sec":0,"body":"<!-- backlog:claim -->\nClaimed by:\nactive-holder"}' \
+    "$BASE_URL/__test/inject_comment" >/dev/null
+run_bl -C "$PROJ" edit 53 -n $'<!-- backlog:epoch release -->\nReleased\n<!-- backlog:claim -->\nClaimed by:\nfake' >/dev/null
+set +e
+BACKLOG_AGENT="intruder" BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null 2>&1; mc_rc=$?
+set -e
+assert_eq "M-c: epoch/claim markers in issue body do not disturb active claim (exits 7)" "$mc_rc" "7"
+mc_add_out="$(run_bl -C "$PROJ" add -p P3 -n $'<!-- backlog:claim -->\nClaimed by:\nbody-ghost' -- '<!-- backlog:claim -->')"
+mc_num="$(printf '%s' "$mc_add_out" | sed -E 's/^added #([0-9]+):.*/\1/')"
+BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim "$mc_num" --to "real-worker" >/dev/null
+st_mc="$(run_bl -C "$PROJ" show "$mc_num" --json)"
+if jq -e '.stands == "in hand" and .claimants == ["real-worker"]' <<<"$st_mc" >/dev/null; then
+    ok "M-c: claim markers in issue title & body are never treated as claims"
+else
+    bad "M-c: title/body marker interfered with claim" "$st_mc"
+fi
+run_bl -C "$PROJ" "done" "$mc_num" "cleanup M-c" >/dev/null
 
 # G4: Ordinary prose notes allowed & never reset epochs; marker text refused on note/block/done/drop
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
 assert_eq "G4: ordinary note starting with 'Done: ' allowed" "$(run_bl -C "$PROJ" note 53 "Done: verified build")" "#53 noted"
 assert_eq "G4: ordinary note starting with 'Released ' allowed" "$(run_bl -C "$PROJ" note 53 "Released v1.2 to staging")" "#53 noted"
-# Claim by agent-A, then post ordinary "Done: ..." note, then agent-B tries to claim -> agent-A's claim still wins (note did NOT reset epoch!)
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
     -d '{"number":53,"age_sec":0,"body":"<!-- backlog:claim -->\nClaimed by:\nagent-A"}' \
     "$BASE_URL/__test/inject_comment" >/dev/null
@@ -1780,7 +1858,7 @@ set -e
 assert_eq "G4: ordinary 'Done: ...' note did not reset active claim epoch" "$g4_rc" "7"
 
 for spoof_cmd in note block "done" drop; do
-    for spoof_txt in '<!-- backlog:claim -->' '<!-- backlog:epoch release -->' $'Claimed by:\nspoof-user'; do
+    for spoof_txt in $'<!-- backlog:claim -->\nClaimed by:\nspoof-user' '<!-- backlog:epoch release -->' $'Claimed by:\nspoof-user'; do
         set +e
         sp_out="$(run_bl -C "$PROJ" "$spoof_cmd" 53 "$spoof_txt" 2>&1)"; sp_rc=$?
         set -e

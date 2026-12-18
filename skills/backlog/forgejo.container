@@ -1,0 +1,44 @@
+# Forgejo: a self-hosted Git forge and issue backlog on this machine.
+# Rootless Podman, run by systemd through Quadlet:
+#   systemctl --user daemon-reload && systemctl --user start forgejo
+# Replace 192.0.2.10 (an RFC 5737 example address) with the bind address you
+# want: 127.0.0.1 for host-only use, or a private LAN/WireGuard IP if local
+# container sessions also need to reach Forgejo (containers cannot reach host
+# loopback). Data: ~/.local/share/forgejo (mode 700). Tokens and config:
+# ~/.config/forgejo/ (mode 700, files mode 600).
+
+[Unit]
+Description=Forgejo, a local Git forge and issue backlog (http://192.0.2.10:3000)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=codeberg.org/forgejo/forgejo:17.0.2-rootless
+ContainerName=forgejo
+# The image's git user is 1000:1000; keep-id maps it to you, so the files on
+# the host are owned by your user.
+UserNS=keep-id:uid=1000,gid=1000
+Volume=%h/.local/share/forgejo/data:/var/lib/gitea:Z
+PublishPort=192.0.2.10:3000:3000
+Environment=FORGEJO__server__ROOT_URL=http://192.0.2.10:3000/
+Environment=FORGEJO__server__HTTP_PORT=3000
+Environment=FORGEJO__server__DISABLE_SSH=true
+Environment=FORGEJO__database__DB_TYPE=sqlite3
+Environment=FORGEJO__security__INSTALL_LOCK=true
+Environment=FORGEJO__service__DISABLE_REGISTRATION=true
+Environment=FORGEJO__service__REQUIRE_SIGNIN_VIEW=true
+Environment=FORGEJO__repository__DEFAULT_PRIVATE=private
+# The first branch of a repository made in the web interface; a repository
+# made by a push takes the pushed branch instead.
+Environment=FORGEJO__repository__DEFAULT_BRANCH=main
+# `git push` to a new name creates the repository (private), so tokens need
+# only write:repository, not write:user.
+Environment=FORGEJO__repository__ENABLE_PUSH_CREATE_USER=true
+Environment=FORGEJO__repository__DEFAULT_PUSH_CREATE_PRIVATE=true
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# forgejo-repo: check a new Forgejo repository name or set a repository's
+# description without exposing the Forgejo token to the caller.
+#
+#   forgejo-repo check NAME          NAME is a valid repository name that is
+#                                    not taken: print its clone URL, exit 0.
+#                                    Otherwise say why on stderr, exit 1.
+#   forgejo-repo describe NAME TEXT  set the repository's description.
+#
+# Creating the repository is a `git push` to the clone URL (Forgejo's
+# push-to-create); this only checks and describes.
+#
+# Reads ~/.config/forgejo/url (the base URL with owner, e.g.
+# http://192.0.2.10:3000/alice) and ~/.config/forgejo/host-token (or
+# FORGEJO_TOKEN_FILE). The token is passed to curl via a mode 600 header file
+# in a private temp directory, never on argv, env, or xtrace output.
+set -euo pipefail
+shopt -s inherit_errexit
+
+PROG="forgejo-repo"
+
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'USAGE' >&2
+Usage:
+  forgejo-repo check NAME          print clone URL if NAME is valid and free
+  forgejo-repo describe NAME TEXT  set repository description
+
+Reads ${XDG_CONFIG_HOME:-~/.config}/forgejo/url and host-token
+(or $FORGEJO_TOKEN_FILE). Plain http:// to public hosts requires
+BACKLOG_ALLOW_HTTP=1.
+USAGE
+    exit 2
+}
+
+case "${1:-}" in
+    -h|--help|help)
+        usage ;;
+esac
+
+[ $# -ge 2 ] || usage
+
+command -v curl >/dev/null || die "curl is not installed"
+command -v jq >/dev/null || die "jq is not installed"
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}/forgejo"
+[ -r "$config/url" ] || die "$config/url is missing (run forgejo-setup first)"
+base=""
+base="$(head -n 1 "$config/url" | tr -d '\r\n')"
+base="${base%/}"
+[ -n "$base" ] || die "$config/url is empty"
+
+token_file="${FORGEJO_TOKEN_FILE:-$config/host-token}"
+[ -r "$token_file" ] || die "no token file $token_file (set FORGEJO_TOKEN_FILE)"
+
+# Refuse group- or world-readable token files.
+check_token_perms() {
+    local f="$1" mode=""
+    if mode="$(stat -L -c '%a' "$f" 2>/dev/null)"; then
+        :
+    elif mode="$(stat -L -f '%Lp' "$f" 2>/dev/null)"; then
+        :
+    else
+        die "could not check permissions on $f"
+    fi
+    if [ $(( 8#$mode & 8#077 )) -ne 0 ]; then
+        die "refusing token file $f (mode $mode): must not be group- or world-readable (run chmod 600 $f)"
+    fi
+}
+check_token_perms "$token_file"
+
+tok_bytes=""
+tok_bytes="$(tr -d '[:space:]' < "$token_file" | wc -c)"
+if [ "$tok_bytes" -eq 0 ]; then
+    die "token file $token_file is empty"
+fi
+
+server="${base%/*}"
+owner="${base##*/}"
+[ -n "$server" ] && [ -n "$owner" ] && [ "$server" != "$base" ] || \
+    die "$config/url must include server and owner (e.g. https://forgejo.example/alice)"
+
+valid_owner() {
+    local LC_ALL=C s="${1:-}"
+    [[ "$s" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || return 1
+    [[ "$s" != -* && "$s" != .* && "$s" != *..* ]]
+}
+
+valid_name() {
+    # Forgejo's rules: ASCII letters, digits, '-', '_' and '.', at most 100
+    # chars, not starting with '-' or '.', no '..', not ending in .git or .wiki.
+    local LC_ALL=C s="${1:-}" lc
+    [[ "$s" =~ ^[A-Za-z0-9._-]{1,100}$ ]] || return 1
+    [[ "$s" != -* && "$s" != .* && "$s" != *..* ]] || return 1
+    lc="${s,,}"
+    [[ "$lc" != *.git && "$lc" != *.wiki ]]
+}
+
+is_private_or_loopback_host() {
+    local LC_ALL=C h="${1,,}"
+    h="${h#[}"; h="${h%]}"
+    case "$h" in
+        localhost|::1|127.*) return 0 ;;
+        10.*|192.168.*) return 0 ;;
+        172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 0 ;;
+        fc*|fd*|fe80:*) return 0 ;;
+    esac
+    return 1
+}
+
+HTTP_WARNED=0
+validate_server_url() {
+    local LC_ALL=C u="$1" scheme rest authority host_only
+    if [[ "$u" =~ [[:space:][:cntrl:]] ]]; then
+        die "Forgejo URL must not contain whitespace or control characters"
+    fi
+    case "$u" in
+        http://*)  scheme="http";  rest="${u#http://}" ;;
+        https://*) scheme="https"; rest="${u#https://}" ;;
+        *) die "Forgejo URL must use http:// or https://" ;;
+    esac
+    case "$u" in
+        *\?*|*\#*) die "Forgejo URL must not contain query or fragment" ;;
+    esac
+    authority="${rest%%/*}"
+    case "$authority" in
+        *@*) die "Forgejo URL must not contain embedded credentials" ;;
+    esac
+    [ -n "$authority" ] || die "Forgejo URL is missing a host"
+    if [[ "$authority" == \[*\]* ]]; then
+        host_only="${authority%%]*}]"
+        local after_bracket="${authority#"$host_only"}"
+        if [ -n "$after_bracket" ]; then
+            [[ "$after_bracket" =~ ^:[0-9]{1,5}$ ]] || die "Forgejo URL has an invalid port"
+        fi
+    else
+        host_only="${authority%%:*}"
+        if [ "$authority" != "$host_only" ]; then
+            local port_part="${authority#*:}"
+            [[ "$port_part" =~ ^[0-9]{1,5}$ ]] || die "Forgejo URL has an invalid port"
+        fi
+    fi
+    [ -n "$host_only" ] && [ "$host_only" != "[]" ] || die "Forgejo URL is missing a host"
+    if [ "$scheme" = http ]; then
+        if is_private_or_loopback_host "$host_only"; then
+            if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ] && [ "$HTTP_WARNED" = 0 ]; then
+                printf '%s: warning: using plaintext http:// to %s (set BACKLOG_ALLOW_HTTP=1 to silence)\n' "$PROG" "$authority" >&2
+                HTTP_WARNED=1
+            fi
+        else
+            if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ]; then
+                die "refusing plaintext http:// to non-private host $authority (use https:// or set BACKLOG_ALLOW_HTTP=1)"
+            fi
+        fi
+    fi
+}
+
+validate_server_url "$server"
+valid_owner "$owner" || die "invalid owner '$owner' in $config/url"
+
+command="$1"
+name="$2"
+valid_name "$name" || \
+    die "\"$name\" is not a valid repository name: use ASCII letters, digits, '-', '_' and '.' (at most 100, no leading '-' or '.', no '..', not ending in .git/.wiki)"
+
+TMP="$(umask 077; mktemp -d)"
+CUR_CHILD_PID=""
+cleanup() {
+    if [ -n "$CUR_CHILD_PID" ]; then
+        kill "$CUR_CHILD_PID" 2>/dev/null || true
+        wait "$CUR_CHILD_PID" 2>/dev/null || true
+        CUR_CHILD_PID=""
+    fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+
+# Build auth header & raw token copy without placing token in any variable, argv, or xtrace.
+(
+    set +x
+    umask 077
+    {
+        printf 'Authorization: token '
+        tr -d '[:space:]' < "$token_file"
+        printf '\n'
+    } > "$TMP/auth"
+    tr -d '[:space:]' < "$token_file" > "$TMP/tok"
+) 2>/dev/null
+
+# api METHOD PATH [JSON_FILE]: sets API_CODE; response body goes to $TMP/body.
+API_CODE=""
+api() {
+    local method="$1" path="$2" data_file="${3-}" old_umask rc=0
+    local args=(
+        -q -sS --path-as-is
+        --proto '=http,https'
+        --max-redirs 0
+        --connect-timeout "${FORGEJO_CONNECT_TIMEOUT:-5}"
+        --max-time "${FORGEJO_MAX_TIME:-30}"
+        -o "$TMP/body" -w '%{http_code}'
+        -X "$method"
+        -H "@$TMP/auth"
+        -H 'Accept: application/json'
+    )
+    if [ -n "$data_file" ]; then
+        args+=(-H 'Content-Type: application/json' --data-binary "@$data_file")
+    fi
+    old_umask="$(umask)"
+    umask 077
+    rm -f "$TMP/body" "$TMP/code"
+    curl "${args[@]}" -- "$server/api/v1$path" > "$TMP/code" 2>/dev/null &
+    CUR_CHILD_PID=$!
+    wait "$CUR_CHILD_PID" || rc=$?
+    CUR_CHILD_PID=""
+    umask "$old_umask"
+    if [ "$rc" -ne 0 ]; then
+        die "cannot reach Forgejo at $server"
+    fi
+    API_CODE="$(cat "$TMP/code" 2>/dev/null || true)"
+    [ -n "$API_CODE" ] || die "cannot reach Forgejo at $server"
+}
+
+# Extract only a cleaned, length-capped JSON .message and scrub exact token bytes.
+err_preview() {
+    local msg=""
+    if [ -r "$TMP/body" ]; then
+        msg="$(jq -r '
+            if type == "object" and (.message | type) == "string" then
+                .message
+                | gsub("\u001b\\[[0-9;?]*[ -/]*[@-~]"; "")
+                | gsub("\u001b\\][^\u0007\u001b]*(\u0007|\u001b\\\\)"; "")
+                | gsub("\u009b[0-9;?]*[ -/]*[@-~]"; "")
+                | gsub("[\r\n\t]+"; " ")
+                | gsub("[\u0000-\u001f\u007f-\u009f]"; "")
+                | .[0:200]
+            else empty end' "$TMP/body" 2>/dev/null || true)"
+    fi
+    [ -n "$msg" ] || return 0
+    (
+        set +x
+        awk -v tokfile="$TMP/tok" '
+            BEGIN {
+                tok = ""
+                if ((getline tok < tokfile) < 0) tok = ""
+                close(tokfile)
+            }
+            {
+                s = $0
+                if (length(tok) > 0) {
+                    while ((idx = index(s, tok)) > 0) {
+                        s = substr(s, 1, idx - 1) "[REDACTED]" substr(s, idx + length(tok))
+                    }
+                }
+                print s
+            }
+        ' <<<"$msg" | sed -E 's/(Authorization:[[:space:]]*)[^[:space:]]+([[:space:]]+[^[:space:]]+)?/\1[REDACTED]/gi; s/([Tt]oken[[:space:]]+)[A-Za-z0-9._~+\/-]{16,}/\1[REDACTED]/g'
+    ) 2>/dev/null
+}
+
+case "$command" in
+    check)
+        [ $# -eq 2 ] || usage
+        api GET "/repos/$owner/$name"
+        case "$API_CODE" in
+            404) echo "$base/$name.git" ;;
+            200) die "$owner/$name already exists: choose another name" ;;
+            3??) die "Forgejo returned redirect (HTTP $API_CODE); redirects are not followed" ;;
+            401|403) die "Forgejo refused token (HTTP $API_CODE)" ;;
+            *)
+                preview="$(err_preview)"
+                die "Forgejo answered HTTP $API_CODE${preview:+: $preview}" ;;
+        esac
+        ;;
+    describe)
+        [ $# -eq 3 ] || usage
+        (
+            umask 077
+            printf '%s' "$3" > "$TMP/desc"
+            jq -nc --rawfile d "$TMP/desc" '{description: $d}' > "$TMP/req.json"
+            rm -f "$TMP/desc"
+        )
+        api PATCH "/repos/$owner/$name" "$TMP/req.json"
+        case "$API_CODE" in
+            200)
+                jq empty "$TMP/body" 2>/dev/null || die "unexpected response from server (expected JSON)" ;;
+            3??) die "Forgejo returned redirect (HTTP $API_CODE); redirects are not followed" ;;
+            401|403) die "Forgejo refused token (HTTP $API_CODE)" ;;
+            *)
+                preview="$(err_preview)"
+                die "Forgejo answered HTTP $API_CODE${preview:+: $preview}" ;;
+        esac
+        ;;
+    *)
+        usage
+        ;;
+esac

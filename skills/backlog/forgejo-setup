@@ -1,0 +1,674 @@
+#!/usr/bin/env bash
+# forgejo-setup — install and bootstrap a local rootless Podman Forgejo
+# systemd user service (Quadlet) for the Forgejo backlog skill.
+#
+# Safe by default:
+#   - Refuses to overwrite an existing unit, non-empty data dir, url, or
+#     token file unless --force is passed.
+#   - Idempotent when re-run with the same parameters against an existing
+#     forgejo-setup installation.
+#   - --dry-run prints every step and changes nothing.
+#   - --uninstall prints manual removal steps only and changes nothing.
+#   - Passwords and tokens are never passed on argv, never stored in shell
+#     variables, never printed, staged inside a mode-700 temp directory cleaned
+#     on EXIT/INT/TERM/HUP, and installed atomically mode 600 in a mode 700 dir.
+#   - Never runs root or host-wide commands (enable-linger, firewall, container
+#     runner config); prints them for the user instead.
+set -euo pipefail
+shopt -s inherit_errexit
+
+PROG="forgejo-setup"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TEMPLATE="$SCRIPT_DIR/forgejo.container"
+
+BIND="127.0.0.1"
+PORT="3000"
+LOCAL_USER="${USER:-$(id -un 2>/dev/null || echo user)}"
+ADMIN_USER="$LOCAL_USER"
+ADMIN_EMAIL=""
+ADD_GIT_HELPER=0
+FORCE=0
+FORCE_PORT=0
+ASSUME_YES=0
+DRY_RUN=0
+UNINSTALL=0
+POLL_TIMEOUT="${FORGEJO_POLL_TIMEOUT:-180}"
+POLL_INTERVAL="${FORGEJO_POLL_INTERVAL:-1}"
+
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+usage_err() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
+
+usage() {
+    cat <<'USAGE'
+forgejo-setup — install a local Forgejo systemd user service (Quadlet)
+
+Usage:
+  forgejo-setup [options]
+
+Options:
+  --bind ADDR               address to bind Forgejo on (default: 127.0.0.1;
+                            use a specific private LAN/VPN IP if local
+                            containers need access — containers cannot reach
+                            127.0.0.1; wildcards 0.0.0.0 / :: are refused)
+  --port PORT               host TCP port (default: 3000)
+  --user USERNAME           admin username to create (default: current user)
+  --email EMAIL             admin email (default: <user>@localhost.invalid)
+  --git-credential-helper   add git credential.<URL>.helper reading host-token
+  --force                   allow overwriting existing unit/url/tokens (never
+                            deletes the Forgejo data directory)
+  --force-port              skip port-in-use check when neither ss nor python3
+                            is installed
+  -y, --yes                 confirm non-loopback bind non-interactively
+  --dry-run                 print every planned step and change nothing
+  --uninstall               print manual uninstall steps only and exit
+  --poll-timeout SECS       readiness wait bound in seconds (default: 180)
+  -h, --help                show this help
+USAGE
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --bind)
+            [ $# -ge 2 ] || usage_err "--bind needs an address"
+            BIND="$2"; shift 2 ;;
+        --bind=*)
+            BIND="${1#--bind=}"; shift ;;
+        --port)
+            [ $# -ge 2 ] || usage_err "--port needs a port number"
+            PORT="$2"; shift 2 ;;
+        --port=*)
+            PORT="${1#--port=}"; shift ;;
+        --user)
+            [ $# -ge 2 ] || usage_err "--user needs a username"
+            ADMIN_USER="$2"; shift 2 ;;
+        --user=*)
+            ADMIN_USER="${1#--user=}"; shift ;;
+        --email)
+            [ $# -ge 2 ] || usage_err "--email needs an address"
+            ADMIN_EMAIL="$2"; shift 2 ;;
+        --email=*)
+            ADMIN_EMAIL="${1#--email=}"; shift ;;
+        --git-credential-helper)
+            ADD_GIT_HELPER=1; shift ;;
+        --force)
+            FORCE=1; shift ;;
+        --force-port)
+            FORCE_PORT=1; shift ;;
+        -y|--yes)
+            ASSUME_YES=1; shift ;;
+        --dry-run)
+            DRY_RUN=1; shift ;;
+        --uninstall)
+            UNINSTALL=1; shift ;;
+        --poll-timeout)
+            [ $# -ge 2 ] || usage_err "--poll-timeout needs seconds"
+            POLL_TIMEOUT="$2"; shift 2 ;;
+        --poll-timeout=*)
+            POLL_TIMEOUT="${1#--poll-timeout=}"; shift ;;
+        -h|--help|help)
+            usage; exit 0 ;;
+        *)
+            usage_err "unknown option: $1" ;;
+    esac
+done
+
+# Validate inputs strictly (pinned to LC_ALL=C).
+valid_bind() {
+    local LC_ALL=C s="$1"
+    [[ "$s" =~ ^[A-Za-z0-9.:-]+$ ]] || return 1
+    [[ "$s" != -* && "$s" != .* && "$s" != *..* ]]
+}
+valid_user() {
+    local LC_ALL=C s="$1"
+    [[ "$s" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || return 1
+    [[ "$s" != -* && "$s" != .* && "$s" != *..* ]]
+}
+valid_email() {
+    local LC_ALL=C s="$1"
+    [[ "$s" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]]
+}
+
+valid_bind "$BIND" || usage_err "invalid bind address: $BIND"
+case "$BIND" in
+    0.0.0.0|::|0:0:0:0:0:0:0:0)
+        usage_err "refusing wildcard bind address '$BIND': choose 127.0.0.1 or a specific private interface IP" ;;
+esac
+[[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || usage_err "invalid port: $PORT"
+valid_user "$ADMIN_USER" || usage_err "invalid username: $ADMIN_USER"
+[ -n "$ADMIN_EMAIL" ] || ADMIN_EMAIL="${ADMIN_USER}@localhost.invalid"
+valid_email "$ADMIN_EMAIL" || usage_err "invalid email: $ADMIN_EMAIL"
+[[ "$POLL_TIMEOUT" =~ ^[0-9]+$ ]] && [ "$POLL_TIMEOUT" -ge 1 ] || usage_err "invalid --poll-timeout: $POLL_TIMEOUT"
+
+IS_LOOPBACK=0
+case "${BIND,,}" in
+    127.*|::1|localhost) IS_LOOPBACK=1 ;;
+esac
+
+if [[ "$BIND" == *:* ]]; then
+    URL_HOST="[$BIND]"
+    PUBLISH_BIND="[$BIND]"
+else
+    URL_HOST="$BIND"
+    PUBLISH_BIND="$BIND"
+fi
+BASE="http://${URL_HOST}:${PORT}"
+OWNER_URL="${BASE}/${ADMIN_USER}"
+
+XDG_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
+XDG_DAT="${XDG_DATA_HOME:-$HOME/.local/share}"
+UNIT_DIR="$XDG_CFG/containers/systemd"
+UNIT_FILE="$UNIT_DIR/forgejo.container"
+DATA_ROOT="$XDG_DAT/forgejo"
+DATA_DIR="$DATA_ROOT/data"
+CONF_DIR="$XDG_CFG/forgejo"
+URL_FILE="$CONF_DIR/url"
+ADMIN_PASS_FILE="$CONF_DIR/admin-password"
+BACKLOG_TOK_FILE="$CONF_DIR/backlog-token"
+HOST_TOK_FILE="$CONF_DIR/host-token"
+SESSION_TOK_FILE="$CONF_DIR/session-token"
+
+if [ "$UNINSTALL" = 1 ]; then
+    cat <<EOF
+Manual uninstall steps for Forgejo (nothing was changed):
+
+  1. Stop the user service:
+       systemctl --user stop forgejo
+
+  2. Remove the Quadlet unit and reload systemd:
+       rm -f "$UNIT_FILE"
+       systemctl --user daemon-reload
+
+  3. (Optional) Remove the Git credential helper, if configured:
+       git config --global --unset "credential.${BASE}.helper"
+
+  4. (Optional, DESTRUCTIVE) Remove Forgejo data and tokens:
+       rm -rf "$DATA_ROOT" "$CONF_DIR"
+
+  5. (Optional) Remove the container image:
+       podman rmi codeberg.org/forgejo/forgejo:17.0.2-rootless
+EOF
+    exit 0
+fi
+
+[ -r "$TEMPLATE" ] || die "Quadlet template not found at $TEMPLATE"
+
+TMP=""
+TMP="$(umask 077; mktemp -d)"
+CUR_CHILD_PID=""
+STAGED_FILES=()
+
+cleanup() {
+    if [ -n "$CUR_CHILD_PID" ]; then
+        kill "$CUR_CHILD_PID" 2>/dev/null || true
+        wait "$CUR_CHILD_PID" 2>/dev/null || true
+        CUR_CHILD_PID=""
+    fi
+    local f
+    for f in "${STAGED_FILES[@]+"${STAGED_FILES[@]}"}"; do
+        [ -n "$f" ] && rm -f "$f" 2>/dev/null || true
+    done
+    STAGED_FILES=()
+    if [ -n "$TMP" ]; then
+        rm -rf "$TMP"
+        TMP=""
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+
+# Atomically install a file from $TMP into $dest with mode $mode, ensuring any
+# same-filesystem staging file is tracked in STAGED_FILES and removed on signal.
+atomic_install_file() {
+    local src="$1" dest="$2" mode="$3" dest_dir stage old_umask
+    dest_dir="$(dirname "$dest")"
+    old_umask="$(umask)"
+    umask 077
+    stage="$(mktemp "$dest_dir/.forgejo-stage.XXXXXX")"
+    STAGED_FILES+=("$stage")
+    (
+        set +x
+        cp "$src" "$stage"
+        chmod "$mode" "$stage"
+        mv -f "$stage" "$dest"
+    )
+    umask "$old_umask"
+    # Remove completed stage entry
+    local next=() f
+    for f in "${STAGED_FILES[@]+"${STAGED_FILES[@]}"}"; do
+        [ "$f" != "$stage" ] && next+=("$f")
+    done
+    STAGED_FILES=("${next[@]+"${next[@]}"}")
+}
+
+# Render Quadlet unit from template, honouring custom XDG_DATA_HOME when set.
+render_unit() {
+    local vol_spec="%h/.local/share/forgejo/data:/var/lib/gitea:Z"
+    if [ "$DATA_DIR" != "$HOME/.local/share/forgejo/data" ]; then
+        vol_spec="${DATA_DIR}:/var/lib/gitea:Z"
+    fi
+    awk -v url_host="$URL_HOST" -v pub_bind="$PUBLISH_BIND" -v port="$PORT" -v vol="$vol_spec" '
+        {
+            gsub(/PublishPort=192\.0\.2\.10:3000:3000/, "PublishPort=" pub_bind ":" port ":3000")
+            gsub(/http:\/\/192\.0\.2\.10:3000/, "http://" url_host ":" port)
+            if ($0 ~ /^Volume=/) {
+                print "Volume=" vol
+                next
+            }
+            print
+        }
+    ' "$TEMPLATE"
+}
+render_unit > "$TMP/forgejo.container"
+
+# ---------------------------------------------------------------------------
+# Preflight checks
+# ---------------------------------------------------------------------------
+preflight() {
+    local missing=() cmd
+    for cmd in podman systemctl curl; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    if [ "$ADD_GIT_HELPER" = 1 ]; then
+        command -v git >/dev/null 2>&1 || missing+=("git")
+    fi
+    if [ "${#missing[@]}" -gt 0 ]; then
+        die "missing required command(s): ${missing[*]}"
+    fi
+
+    if ! systemctl --user show-environment >/dev/null 2>&1; then
+        die "systemd user session is not reachable (systemctl --user show-environment failed)"
+    fi
+
+    local rootless=""
+    if ! rootless="$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)"; then
+        die "podman is not working for this user (podman info failed)"
+    fi
+    if [ "$rootless" != "true" ]; then
+        printf '%s: warning: podman reports Rootless=%s (expected true for rootless Quadlet)\n' "$PROG" "${rootless:-unknown}" >&2
+    fi
+}
+
+# Check whether $BIND:$PORT is already bound.
+# Uses real Linux `ss -Htln` (5 columns: State Recv-Q Send-Q Local:Port Peer:Port),
+# falling back to a real TCP socket bind check via python3; refuses if neither
+# exists unless --force-port is given.
+port_is_in_use() {
+    if [ "$FORCE_PORT" = 1 ]; then
+        return 1
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        local lines=""
+        lines="$(ss -Htln "sport = :$PORT" 2>/dev/null || true)"
+        [ -n "$lines" ] || return 1
+        if awk -v b="$BIND" -v p="$PORT" '
+            {
+                addr = $4
+                # Strip optional interface scope suffix (e.g. %lo or %eth0)
+                sub(/%[^]:]+/, "", addr)
+                if (addr == "0.0.0.0:" p || addr == "*:" p || addr == "[::]:" p || addr == ":::" p || addr == b ":" p || addr == "[" b "]:" p) {
+                    found = 1
+                }
+            }
+            END { exit(found ? 0 : 1) }
+        ' <<<"$lines"; then
+            return 0
+        fi
+        return 1
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$BIND" "$PORT" <<'PY' >/dev/null 2>&1 && return 1 || return 0
+import socket, sys
+bind, port = sys.argv[1], int(sys.argv[2])
+fam = socket.AF_INET6 if ":" in bind else socket.AF_INET
+s = socket.socket(fam, socket.SOCK_STREAM)
+try:
+    s.bind((bind, port))
+finally:
+    s.close()
+PY
+    else
+        die "cannot verify port $BIND:$PORT is free (neither ss nor python3 is installed); pass --force-port to skip"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Existing-state & overwrite-refusal guard
+# ---------------------------------------------------------------------------
+UNIT_EXISTS=0
+UNIT_MATCHES=0
+URL_EXISTS=0
+URL_MATCHES=0
+DATA_NONEMPTY=0
+EXISTING_SECRETS=()
+
+if [ -e "$UNIT_FILE" ]; then
+    UNIT_EXISTS=1
+    if [ -f "$UNIT_FILE" ] && cmp -s "$TMP/forgejo.container" "$UNIT_FILE"; then
+        UNIT_MATCHES=1
+    fi
+fi
+
+if [ -e "$URL_FILE" ]; then
+    URL_EXISTS=1
+    existing_url=""
+    existing_url="$(head -n 1 "$URL_FILE" | tr -d '\r\n')"
+    if [ -f "$URL_FILE" ] && [ "$existing_url" = "$OWNER_URL" ]; then
+        URL_MATCHES=1
+    fi
+fi
+
+if [ -d "$DATA_DIR" ]; then
+    data_entries=""
+    data_entries="$(ls -A "$DATA_DIR" 2>/dev/null || true)"
+    [ -n "$data_entries" ] && DATA_NONEMPTY=1
+fi
+
+for f in "$ADMIN_PASS_FILE" "$BACKLOG_TOK_FILE" "$HOST_TOK_FILE" "$SESSION_TOK_FILE"; do
+    [ -e "$f" ] && EXISTING_SECRETS+=("$f")
+done
+
+check_no_clobber() {
+    [ "$FORCE" = 1 ] && return 0
+    if [ "$UNIT_EXISTS" = 1 ] && [ "$UNIT_MATCHES" = 0 ]; then
+        die "existing Quadlet unit at $UNIT_FILE differs (refusing to overwrite without --force)"
+    fi
+    if [ "$URL_EXISTS" = 1 ] && [ "$URL_MATCHES" = 0 ]; then
+        die "existing config at $URL_FILE differs (refusing to overwrite without --force)"
+    fi
+    if [ "$UNIT_EXISTS" = 0 ] && [ "$DATA_NONEMPTY" = 1 ]; then
+        die "existing non-empty data directory at $DATA_DIR (refusing to reuse without --force)"
+    fi
+    if [ "$UNIT_EXISTS" = 0 ] && [ "${#EXISTING_SECRETS[@]}" -gt 0 ]; then
+        die "existing Forgejo secret file(s) found (${EXISTING_SECRETS[*]}) without a matching unit (refusing to overwrite without --force)"
+    fi
+    if [ "$UNIT_MATCHES" = 1 ] && [ "$URL_EXISTS" = 0 ] && [ "${#EXISTING_SECRETS[@]}" -gt 0 ]; then
+        die "existing Forgejo secret file(s) found (${EXISTING_SECRETS[*]}) with missing $URL_FILE (refusing to overwrite without --force)"
+    fi
+}
+
+print_manual_steps() {
+    cat <<EOF
+
+Manual steps (NOT executed by $PROG):
+
+  1. Keep Forgejo running while logged out / across reboots:
+       loginctl enable-linger "$LOCAL_USER"
+
+EOF
+    if [ "$IS_LOOPBACK" = 1 ]; then
+        cat <<EOF
+  2. Firewall / containers:
+       Forgejo is bound to loopback ($BIND:$PORT) — host-only, no firewall
+       rule needed. Local container sessions cannot reach host loopback;
+       re-run with --bind <PRIVATE_IP> --force --yes if containers need access.
+EOF
+    else
+        cat <<EOF
+  2. Firewall (only if other machines on your network should reach Forgejo;
+     local rootless Podman containers already reach this host's IP):
+       sudo ufw allow in on <IFACE> from <CLIENT_IP> to $BIND port $PORT proto tcp
+
+  3. Container session runners (optional):
+       If a container session runner clones private repositories from this
+       Forgejo over HTTP, configure its git credential source for ${BASE}/
+       to read the token from:
+         ${SESSION_TOK_FILE}
+EOF
+    fi
+
+    if [ "$ADD_GIT_HELPER" = 0 ]; then
+        cat <<EOF
+
+  Optional: let Git on this host authenticate to Forgejo using host-token:
+       git config --global 'credential.${BASE}.helper' \\
+         '!f() { test "\$1" = get && printf "username=git\\npassword=%s\\n" "\$(cat "$HOST_TOK_FILE")"; }; f'
+EOF
+    fi
+}
+
+# Non-loopback bind warning (and --yes requirement in non-interactive runs).
+if [ "$IS_LOOPBACK" = 0 ]; then
+    printf '%s: warning: binding Forgejo to non-loopback address %s:%s over plaintext http://\n' "$PROG" "$BIND" "$PORT" >&2
+fi
+
+# ---------------------------------------------------------------------------
+# Dry-run plan (changes nothing)
+# ---------------------------------------------------------------------------
+if [ "$DRY_RUN" = 1 ]; then
+    check_no_clobber
+    unit_action="write from $TEMPLATE"
+    [ "$UNIT_MATCHES" = 1 ] && unit_action="unchanged"
+    cat <<EOF
+[dry-run] Planned Forgejo setup (no files modified, no commands run):
+  Bind / URL:      $BASE (owner: $ADMIN_USER, email: $ADMIN_EMAIL)
+  Quadlet unit:    $UNIT_FILE ($unit_action)
+  Data directory:  $DATA_DIR (mode 700 on $DATA_ROOT)
+  Config dir:      $CONF_DIR (mode 700)
+  Steps:
+    1. Preflight check: podman (rootless), systemctl --user, curl, port $BIND:$PORT free
+    2. Create directories: $UNIT_DIR, $DATA_DIR, $CONF_DIR (0700)
+    3. Install Quadlet unit: $UNIT_FILE
+    4. Run: systemctl --user daemon-reload && systemctl --user start forgejo
+    5. Poll $BASE/ until HTTP 200/302 (bound: ${POLL_TIMEOUT}s)
+    6. Create admin user '$ADMIN_USER' via podman exec (--random-password; never on argv) -> $ADMIN_PASS_FILE (mode 600)
+    7. Mint tokens via podman exec (--raw; never on argv or stdout):
+         - $BACKLOG_TOK_FILE (scopes: write:issue,write:repository, mode 600)
+         - $HOST_TOK_FILE (scopes: write:repository,read:user, mode 600)
+         - $SESSION_TOK_FILE (scopes: write:repository, mode 600)
+    8. Write $URL_FILE ($OWNER_URL, mode 600)
+EOF
+    if [ "$ADD_GIT_HELPER" = 1 ]; then
+        printf '    9. Configure git global credential.%s.helper reading %s\n' "$BASE" "$HOST_TOK_FILE"
+    else
+        printf '    9. Skip git credential helper (pass --git-credential-helper to configure)\n'
+    fi
+    print_manual_steps
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Real execution
+# ---------------------------------------------------------------------------
+if [ "$IS_LOOPBACK" = 0 ] && [ "$ASSUME_YES" = 0 ]; then
+    if [ -t 0 ]; then
+        reply=""
+        read -r -p "Bind Forgejo to non-loopback $BIND:$PORT over plaintext HTTP? [y/N]: " reply || die "cancelled"
+        case "${reply,,}" in
+            y|yes) ;;
+            *) die "cancelled" ;;
+        esac
+    else
+        die "non-loopback bind ($BIND:$PORT) requires --yes in non-interactive mode"
+    fi
+fi
+
+preflight
+check_no_clobber
+
+SERVICE_ACTIVE=0
+if systemctl --user is-active --quiet forgejo 2>/dev/null; then
+    SERVICE_ACTIVE=1
+fi
+
+if [ "$SERVICE_ACTIVE" = 0 ] && port_is_in_use; then
+    die "port $BIND:$PORT is already in use (choose another --port or --bind)"
+fi
+
+mkdir -p "$UNIT_DIR" "$DATA_DIR"
+chmod 700 "$DATA_ROOT"
+install -d -m 700 "$CONF_DIR"
+chmod 700 "$CONF_DIR"
+
+UNIT_CHANGED=0
+if [ "$UNIT_MATCHES" = 0 ]; then
+    atomic_install_file "$TMP/forgejo.container" "$UNIT_FILE" 644
+    UNIT_CHANGED=1
+    printf '%s: installed %s\n' "$PROG" "$UNIT_FILE"
+else
+    printf '%s: unit %s already up to date\n' "$PROG" "$UNIT_FILE"
+fi
+
+systemctl --user daemon-reload
+if [ "$SERVICE_ACTIVE" = 1 ] && [ "$UNIT_CHANGED" = 1 ]; then
+    systemctl --user restart forgejo
+elif [ "$SERVICE_ACTIVE" = 0 ]; then
+    systemctl --user start forgejo
+fi
+
+# Bounded readiness poll (interruptible on INT/TERM; ignores ~/.curlrc; no redirects).
+elapsed=0
+ready=0
+while [ "$elapsed" -lt "$POLL_TIMEOUT" ]; do
+    rm -f "$TMP/poll.code"
+    curl -q -sS --proto '=http,https' --max-redirs 0 \
+        --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' \
+        -- "$BASE/" > "$TMP/poll.code" 2>/dev/null &
+    CUR_CHILD_PID=$!
+    wait "$CUR_CHILD_PID" 2>/dev/null || true
+    CUR_CHILD_PID=""
+    http_code="$(cat "$TMP/poll.code" 2>/dev/null || echo 000)"
+    case "$http_code" in
+        200|301|302|303|307|308)
+            ready=1
+            break ;;
+    esac
+    sleep "$POLL_INTERVAL" &
+    CUR_CHILD_PID=$!
+    wait "$CUR_CHILD_PID" 2>/dev/null || true
+    CUR_CHILD_PID=""
+    elapsed=$((elapsed + POLL_INTERVAL))
+done
+[ "$ready" = 1 ] || die "Forgejo did not become ready at $BASE within ${POLL_TIMEOUT}s (check: journalctl --user -u forgejo)"
+printf '%s: Forgejo is ready at %s\n' "$PROG" "$BASE"
+
+# Run podman exec interruptibly so SIGTERM/SIGINT kill child and clean $TMP immediately.
+run_podman_exec() {
+    local out_file="$1" err_file="$2"; shift 2
+    local rc=0 old_umask
+    old_umask="$(umask)"
+    umask 077
+    rm -f "$out_file" "$err_file"
+    podman exec forgejo "$@" > "$out_file" 2> "$err_file" &
+    CUR_CHILD_PID=$!
+    wait "$CUR_CHILD_PID" || rc=$?
+    CUR_CHILD_PID=""
+    umask "$old_umask"
+    return "$rc"
+}
+
+# Create admin user with --random-password (password staged solely in $TMP until atomic install).
+create_admin_user() {
+    if [ -s "$ADMIN_PASS_FILE" ] && [ "$FORCE" = 0 ]; then
+        printf '%s: keeping existing admin credentials at %s\n' "$PROG" "$ADMIN_PASS_FILE"
+        return 0
+    fi
+    local rc=0
+    run_podman_exec "$TMP/admin-create.out" "$TMP/admin-create.err" \
+        forgejo admin user create \
+        --admin --username "$ADMIN_USER" --email "$ADMIN_EMAIL" \
+        --random-password --random-password-length 32 \
+        --must-change-password=false || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        if grep -qiE 'already exists|user already exist' "$TMP/admin-create.err" "$TMP/admin-create.out" 2>/dev/null; then
+            rm -f "$TMP/admin-create.out" "$TMP/admin-create.err"
+            printf '%s: Forgejo user '\''%s'\'' already exists (leaving existing password unchanged)\n' "$PROG" "$ADMIN_USER"
+            return 0
+        fi
+        local err_line=""
+        err_line="$(head -n 1 "$TMP/admin-create.err" 2>/dev/null || true)"
+        rm -f "$TMP/admin-create.out" "$TMP/admin-create.err"
+        die "failed to create Forgejo admin user '$ADMIN_USER'${err_line:+: $err_line}"
+    fi
+
+    (
+        set +x
+        umask 077
+        sed -n "s/.*generated random password is '\([^']*\)'.*/\1/p" "$TMP/admin-create.out" > "$TMP/admin-pw.final"
+        if [ ! -s "$TMP/admin-pw.final" ]; then
+            sed -n 's/^[Pp]assword:[[:space:]]*//p' "$TMP/admin-create.out" > "$TMP/admin-pw.final"
+        fi
+    ) 2>/dev/null
+    rm -f "$TMP/admin-create.out" "$TMP/admin-create.err"
+
+    local pw_bytes=0
+    pw_bytes="$(tr -d '[:space:]' < "$TMP/admin-pw.final" | wc -c)"
+    if [ "$pw_bytes" -eq 0 ]; then
+        rm -f "$TMP/admin-pw.final"
+        die "created admin user '$ADMIN_USER' but could not extract generated password from forgejo output"
+    fi
+    atomic_install_file "$TMP/admin-pw.final" "$ADMIN_PASS_FILE" 600
+    rm -f "$TMP/admin-pw.final"
+    printf '%s: created admin user '\''%s'\'' (password saved to %s, mode 600)\n' "$PROG" "$ADMIN_USER" "$ADMIN_PASS_FILE"
+}
+
+mint_token() {
+    local tok_name="$1" scopes="$2" dest="$3"
+    if [ -s "$dest" ] && [ "$FORCE" = 0 ]; then
+        printf '%s: keeping existing token %s\n' "$PROG" "$dest"
+        return 0
+    fi
+    local rc=0 effective_name="$tok_name"
+    run_podman_exec "$TMP/tok.raw" "$TMP/tok.err" \
+        forgejo admin user generate-access-token \
+        --username "$ADMIN_USER" --token-name "$effective_name" \
+        --scopes "$scopes" --raw || rc=$?
+
+    if [ "$rc" -ne 0 ] && grep -qiE 'already|used|exist' "$TMP/tok.err" 2>/dev/null; then
+        rc=0
+        effective_name="${tok_name}-$(date -u +%Y%m%d%H%M%S)"
+        run_podman_exec "$TMP/tok.raw" "$TMP/tok.err" \
+            forgejo admin user generate-access-token \
+            --username "$ADMIN_USER" --token-name "$effective_name" \
+            --scopes "$scopes" --raw || rc=$?
+    fi
+
+    if [ "$rc" -ne 0 ]; then
+        local err_line=""
+        err_line="$(head -n 1 "$TMP/tok.err" 2>/dev/null || true)"
+        rm -f "$TMP/tok.raw" "$TMP/tok.err"
+        die "failed to generate token '$tok_name'${err_line:+: $err_line}"
+    fi
+    rm -f "$TMP/tok.err"
+
+    (
+        set +x
+        umask 077
+        awk 'NF { line = $0 } END { if (line != "") print line }' "$TMP/tok.raw" > "$TMP/tok.final"
+    ) 2>/dev/null
+    rm -f "$TMP/tok.raw"
+
+    local tok_bytes=0
+    tok_bytes="$(tr -d '[:space:]' < "$TMP/tok.final" | wc -c)"
+    if [ "$tok_bytes" -eq 0 ]; then
+        rm -f "$TMP/tok.final"
+        die "forgejo returned an empty token for '$tok_name'"
+    fi
+    atomic_install_file "$TMP/tok.final" "$dest" 600
+    rm -f "$TMP/tok.final"
+    printf '%s: saved token (%s) to %s (mode 600)\n' "$PROG" "$scopes" "$dest"
+}
+
+create_admin_user
+mint_token "backlog" "write:issue,write:repository" "$BACKLOG_TOK_FILE"
+mint_token "host" "write:repository,read:user" "$HOST_TOK_FILE"
+mint_token "sessions" "write:repository" "$SESSION_TOK_FILE"
+
+if [ "$URL_MATCHES" = 0 ]; then
+    (umask 077; printf '%s\n' "$OWNER_URL" > "$TMP/url.final")
+    atomic_install_file "$TMP/url.final" "$URL_FILE" 600
+    rm -f "$TMP/url.final"
+    printf '%s: wrote %s (%s)\n' "$PROG" "$URL_FILE" "$OWNER_URL"
+else
+    printf '%s: %s already up to date (%s)\n' "$PROG" "$URL_FILE" "$OWNER_URL"
+fi
+
+if [ "$ADD_GIT_HELPER" = 1 ]; then
+    # shellcheck disable=SC2016
+    helper_cmd='!f() { test "$1" = get && printf "username=git\npassword=%s\n" "$(cat "'"$HOST_TOK_FILE"'")"; }; f'
+    git config --global "credential.${BASE}.helper" "$helper_cmd"
+    printf '%s: configured git global credential.%s.helper\n' "$PROG" "$BASE"
+fi
+
+print_manual_steps

@@ -78,27 +78,28 @@ prompts.
 
 ### /backlog
 
-A per-project task queue for work you notice but should not stop to do.
-Backed by SQLite rather than a markdown file, because two agents doing
-read-modify-write on a text file silently lose each other's items; here
-writers serialise and work is taken with an atomic claim, so two
-sessions can never pick up the same task. A lease releases items whose
-owner went quiet, so a crashed session cannot park work forever.
+A per-project issue backlog backed by a self-hosted [Forgejo](https://forgejo.org)
+instance, plus a Quadlet setup helper (`forgejo-setup`) that brings up rootless
+Podman Forgejo as a systemd user service and a `forgejo-repo` helper for
+checking and describing repositories without exposing tokens.
 
-Usage: `/backlog` to list, `/backlog add <thing>` to capture,
-`/backlog next` to claim the top item, `/backlog done <id>` to close it.
-Run `skills/backlog/backlog --help` for the full CLI.
+Projects opt in explicitly via a `.forgejo-backlog` file at the git top level
+(one line `OWNER/NAME`, optional `#` comments), or via `BACKLOG_MARKER_FILE` /
+`BACKLOG_FORGEJO_REPO`. With no marker, commands exit cleanly with status `3`
+and touch nothing.
 
-The database is per git repository — shared across branches,
-subdirectories and worktrees, separate per repo — and lives outside the
-repo in `${XDG_DATA_HOME:-~/.local/share}/claude-skills/backlog/<slug>/`.
-It is machine-local: installing this plugin reproduces the tool on a new
-machine, not the items. `backlog init` creates one; nothing is created
-implicitly.
+Usage: `/backlog` to list, `/backlog add` to capture (use `-n - <<'EOF'` for
+notes with backticks or quotes, or `--` before a leading `-`), `/backlog next`
+to claim the top queued item, `/backlog done <id>` to close it, `/backlog block
+<id> "<question>"` when waiting on the user, and
+`bash skills/backlog/forgejo-setup --dry-run` to preview setting up a local
+Forgejo service. Run `bash skills/backlog/backlog --help` for the full CLI and
+exit codes (`write:issue,read:repository` token for daily use, or
+`write:issue,write:repository` to create repositories).
 
-Needs `sqlite3` on `PATH`, or `nix` (it falls back to
-`nix build nixpkgs#sqlite` and caches the resolved path), or
-`BACKLOG_SQLITE` pointing at a binary.
+Needs `curl`, `jq`, and `bash` (plus `git` for push-to-create, `flock` for
+same-host claim serialization, and `podman` + `systemd --user` for
+`forgejo-setup`).
 
 ### /copyparty
 
@@ -169,19 +170,28 @@ hooks/
   session-start.sh  # injects the backlog capture rule, when one exists
 skills/
   backlog/
-    SKILL.md        # skill prompt
-    backlog         # the sqlite-backed CLI
-  git-deploy/
-    SKILL.md
+    SKILL.md           # skill prompt (Forgejo backlog + setup)
+    backlog            # Forgejo-issues backlog CLI
+    forgejo-setup      # rootless Podman Quadlet Forgejo installer
+    forgejo-repo       # repo name check & description helper
+    forgejo.container  # Quadlet unit template
   copyparty/
     SKILL.md
-    copyparty       # rclone WebDAV wrapper
+    copyparty          # rclone WebDAV wrapper
+  git-deploy/
+    SKILL.md
+  publish/
+    SKILL.md
+    publish            # s3-publish.el wrapper
   rust-axum-template/
     SKILL.md
   share/
-    SKILL.md        # skill prompt
-    export.py       # JSONL → HTML conversion
-    upload.sh       # rclone upload
+    SKILL.md           # skill prompt
+    export.py          # JSONL → HTML conversion
+    upload.sh          # rclone upload
+tests/
+  backlog.test.sh      # stubbed Forgejo HTTP + setup test suite
+  fixtures/            # realistic ss/podman/systemctl/forgejo output fixtures
 ```
 
 The repo root is both the marketplace and the single plugin it lists —

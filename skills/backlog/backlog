@@ -1,319 +1,2339 @@
 #!/usr/bin/env bash
-# backlog — a small sqlite-backed task queue, safe for several agents at once.
+# backlog — per-project Forgejo issues backlog CLI.
 #
-# Why sqlite and not a markdown file: concurrent agents doing read-modify-write
-# on a text file silently lose each other's edits. Here writers serialise (WAL +
-# busy_timeout) and a task is claimed with a conditional UPDATE, so exactly one
-# agent can ever win a given item.
+# A task is a Forgejo issue in the repository recorded in the project's
+# `.forgejo-backlog` file (one line `OWNER/NAME`, optional `#` comments), or
+# overridden via $BACKLOG_MARKER_FILE / $BACKLOG_FORGEJO_REPO. Projects opt in
+# explicitly (`backlog enable` or `backlog ensure`); with no marker and no env
+# override, commands refuse cleanly without touching Forgejo.
+#
+# Priorities are labels (P1, P2, P3). Standing is also tracked with labels:
+# `in hand`, `blocked`, `idea`, `dropped`. Missing standard labels are created
+# on enable/ensure and on first write. Pull requests are excluded.
+#
+# Claimants are tracked with blue labels (#1d76db) carrying description
+# `$BACKLOG_CLAIMANT_DESC` (default: `claimant`), stripped on release, block,
+# done, drop, and reopen. Same-host claims serialize via `flock`; across two
+# hosts, claims post a claim comment and use a deterministic tie-break
+# (earliest claim comment ID wins) so concurrent claims never orphan an issue
+# with `in hand` and zero claimants.
+#
+# Token security: tokens are never placed on argv, in environment variables,
+# in shell variables, or in `set -x` output. Group- or world-readable token
+# files are refused. Redirects are never followed and user curl/git config is
+# ignored where tokens are used.
 set -euo pipefail
+shopt -s inherit_errexit
 
-LEASE_MIN="${BACKLOG_LEASE_MIN:-120}"   # an active item whose owner went quiet
-                                        # this long is fair game again
-TIMEOUT_MS="${BACKLOG_TIMEOUT_MS:-10000}"
+VERSION="0.5.0"
+PROG="backlog"
 
-die() { printf 'backlog: %s\n' "$*" >&2; exit 1; }
+# Documented exit codes
+EXIT_OK=0
+EXIT_ERR=1
+EXIT_USAGE=2
+EXIT_NOT_ENABLED=3
+EXIT_UNREACHABLE=4
+EXIT_UNAUTH=5
+EXIT_NOT_FOUND=6
+EXIT_CONFLICT=7
+EXIT_UNEXPECTED=8
 
-# --- sqlite3 discovery -------------------------------------------------------
-# Not installed on NixOS hosts; fall back to nix and cache the resolved path so
-# we pay the lookup once rather than per invocation.
-sqlite_bin() {
-  if [[ -n ${BACKLOG_SQLITE:-} ]]; then printf '%s' "$BACKLOG_SQLITE"; return; fi
-  if command -v sqlite3 >/dev/null 2>&1; then command -v sqlite3; return; fi
-  local cache="${XDG_CACHE_HOME:-$HOME/.cache}/claude-backlog/sqlite3-path" p
-  if [[ -r $cache ]]; then
-    p=$(<"$cache")
-    [[ -x $p ]] && { printf '%s' "$p"; return; }
-  fi
-  local out
-  out=$(nix build nixpkgs#sqlite --no-link --print-out-paths 2>/dev/null | head -1) \
-    || die "need sqlite3: install it, or set BACKLOG_SQLITE to its path"
-  p="$out/bin/sqlite3"
-  [[ -x $p ]] || die "no sqlite3 at $p"
-  mkdir -p "$(dirname "$cache")"
-  printf '%s\n' "$p" >"$cache"
-  printf '%s' "$p"
+die_code() {
+    local code="$1"; shift
+    printf '%s: %s\n' "$PROG" "$*" >&2
+    exit "$code"
 }
+die() { die_code "$EXIT_ERR" "$@"; }
 
-# --- db location -------------------------------------------------------------
-# Per project, kept out of the repo entirely: branch-agnostic, private, and it
-# never shows up as an untracked file. Machine-local by design -- the harness
-# travels via the plugin, the items do not.
-# Resolve to the *main* repo, not the current checkout: a git worktree is the
-# same project on another branch, and agents running in worktree isolation must
-# share the one backlog rather than each getting a blank throwaway.
-project_root() {
-  local common top
-  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { pwd; return; }
-  # A submodule's common dir lives in the superproject's .git/modules/<name>;
-  # treat the submodule as its own project instead of unwrapping to that.
-  case $common in */.git/modules/*) git rev-parse --show-toplevel; return ;; esac
-  top=${common%/}; top=${top%/.git}
-  if [[ -n $top && -d $top ]]; then printf '%s' "$top"
-  else git rev-parse --show-toplevel 2>/dev/null || pwd; fi
-}
-
-db_root() {
-  printf '%s' "${BACKLOG_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-skills/backlog}"
-}
-
-db_path() {
-  if [[ -n ${BACKLOG_DB:-} ]]; then printf '%s' "$BACKLOG_DB"; return; fi
-  local slug
-  slug=$(project_root | sed 's|[/_.]|-|g')
-  printf '%s' "$(db_root)/$slug/backlog.db"
-}
-
-SQLITE=$(sqlite_bin)
-DB=$(db_path)
-OWNER="${BACKLOG_OWNER:-${CLAUDE_SESSION_ID:-$(whoami)@$(hostname)/$$}}"
-
-sq() { "$SQLITE" -cmd ".timeout $TIMEOUT_MS" "$DB" "$@"; }
-esc() { printf '%s' "${1//\'/\'\'}"; }   # single quotes doubled for SQL literals
-
-ensure_db() {
-  [[ -f $DB ]] || die "no backlog here yet — run 'backlog init' (would create $DB)"
-}
-
-cmd_init() {
-  mkdir -p "$(dirname "$DB")"
-  sq <<'SQL'
-PRAGMA journal_mode=WAL;
-CREATE TABLE IF NOT EXISTS items (
-  id         INTEGER PRIMARY KEY,
-  subject    TEXT NOT NULL,
-  note       TEXT NOT NULL DEFAULT '',   -- the WHY, captured while context is live
-  tags       TEXT NOT NULL DEFAULT '',
-  refs       TEXT NOT NULL DEFAULT '',   -- file:line pointers
-  priority   TEXT NOT NULL DEFAULT 'P2',
-  status     TEXT NOT NULL DEFAULT 'pending'
-               CHECK (status IN ('pending','active','done','dropped')),
-  owner      TEXT,
-  claimed_at TEXT,
-  branch     TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE INDEX IF NOT EXISTS items_open ON items(status, priority, id);
-SQL
-  printf 'backlog ready at %s\n' "$DB"
-}
-
-cmd_add() {
-  local subject="" note="" tags="" refs="" prio="P2"
-  while (($#)); do
-    case $1 in
-      -n|--note)     note=$2; shift 2 ;;
-      -t|--tags)     tags=$2; shift 2 ;;
-      -r|--refs)     refs=$2; shift 2 ;;
-      -p|--priority) prio=$2; shift 2 ;;
-      -*)            die "add: unknown flag $1" ;;
-      *)             subject="${subject:+$subject }$1"; shift ;;
+WORK_DIR=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -C|--dir)
+            [ $# -ge 2 ] || die_code "$EXIT_USAGE" "$1 needs a directory"
+            WORK_DIR="$2"; shift 2 ;;
+        --dir=*)
+            WORK_DIR="${1#--dir=}"; shift ;;
+        --version)
+            printf '%s %s\n' "$PROG" "$VERSION"
+            exit "$EXIT_OK" ;;
+        *) break ;;
     esac
-  done
-  [[ -n $subject ]] || die "add: need a subject"
-  case $prio in P1|P2|P3) ;; *) die "add: priority must be P1, P2 or P3" ;; esac
-  ensure_db
-  local branch
-  branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-  sq "INSERT INTO items (subject,note,tags,refs,priority,branch)
-      VALUES ('$(esc "$subject")','$(esc "$note")','$(esc "$tags")',
-              '$(esc "$refs")','$(esc "$prio")','$(esc "$branch")');
-      SELECT 'added #' || last_insert_rowid();"
-}
-
-# One row per line, or --json for machine use.
-render() {
-  local where=$1 json=$2
-  if [[ $json == yes ]]; then
-    sq -json "SELECT * FROM items WHERE $where ORDER BY priority, id;"
-  else
-    sq -noheader -newline '
-' "SELECT printf('#%-3d %s %-7s %s%s%s',
-             id, priority, status, subject,
-             CASE WHEN tags='' THEN '' ELSE '  #' || replace(tags,',',' #') END,
-             CASE WHEN owner IS NULL THEN '' ELSE '  <- ' || owner END)
-       FROM items WHERE $where ORDER BY priority, id;"
-  fi
-}
-
-cmd_list() {
-  local json=no filter="status IN ('pending','active')"
-  while (($#)); do
-    case $1 in
-      --json)   json=yes; shift ;;
-      --all)    filter="1=1"; shift ;;
-      --status) filter="status='$(esc "$2")'"; shift 2 ;;
-      --tag)    filter="$filter AND (',' || tags || ',') LIKE '%,$(esc "$2"),%'"; shift 2 ;;
-      *)        die "list: unknown flag $1" ;;
-    esac
-  done
-  ensure_db
-  render "$filter" "$json"
-}
-
-cmd_show() {
-  local id=$1; shift
-  ensure_db
-  if [[ ${1:-} == --json ]]; then
-    sq -json "SELECT * FROM items WHERE id=$((id));"
-  else
-    sq -noheader -newline '
-' "SELECT printf('#%d  %s  [%s %s]%s%s%s%s%s',
-             id, subject, priority, status,
-             CASE WHEN tags='' THEN '' ELSE char(10)||'tags:   '||tags END,
-             CASE WHEN refs='' THEN '' ELSE char(10)||'refs:   '||refs END,
-             CASE WHEN branch IS NULL OR branch='' THEN '' ELSE char(10)||'branch: '||branch END,
-             CASE WHEN owner IS NULL THEN '' ELSE char(10)||'owner:  '||owner||' since '||claimed_at END,
-             CASE WHEN note='' THEN '' ELSE char(10)||char(10)||note END)
-       FROM items WHERE id=$((id));"
-  fi
-}
-
-# Release leases held by sessions that went away, so a crashed agent cannot
-# park an item forever.
-cmd_sweep() {
-  ensure_db
-  sq "UPDATE items SET owner=NULL, claimed_at=NULL, status='pending',
-             updated_at=datetime('now')
-       WHERE status='active' AND claimed_at IS NOT NULL
-         AND claimed_at < datetime('now','-$((LEASE_MIN)) minutes');
-      SELECT CASE changes() WHEN 0 THEN 'nothing stale'
-             ELSE 'released ' || changes() || ' stale claim(s)' END;"
-}
-
-# The concurrency primitive: a conditional UPDATE, then ask whether we won.
-# Silent; returns 1 if someone else got there first.
-try_claim() {
-  local id=$1 won
-  won=$(sq "UPDATE items SET owner='$(esc "$OWNER")', claimed_at=datetime('now'),
-                   status='active', updated_at=datetime('now')
-             WHERE id=$id AND status='pending' AND owner IS NULL;
-            SELECT changes();")
-  [[ $won == 1 ]]
-}
-
-cmd_claim() {
-  local id=$((${1:?claim: need an id})) json=${2:-}
-  ensure_db
-  try_claim "$id" || {
-    printf 'backlog: #%d is already taken or not pending\n' "$id" >&2
-    return 1
-  }
-  cmd_show "$id" ${json:+--json}
-}
-
-# Losing a race must not mean going home empty-handed: when several agents ask
-# for work at once they all see the same lowest id, so retry down the queue
-# until we win one or the queue is genuinely empty.
-cmd_next() {
-  local json=${1:-} id attempts=0
-  ensure_db
-  cmd_sweep >/dev/null
-  while ((attempts++ < 200)); do
-    id=$(sq -noheader "SELECT id FROM items
-                       WHERE status='pending' AND owner IS NULL
-                       ORDER BY priority, id LIMIT 1;")
-    [[ -n $id ]] || { echo "backlog is clear"; return 0; }
-    if try_claim "$id"; then
-      cmd_show "$id" ${json:+--json}
-      return 0
-    fi
-  done
-  die "next: lost $attempts races in a row — too many agents, or a stuck claim"
-}
-
-set_status() {
-  local id=$((${2:?need an id})) new=$1
-  ensure_db
-  sq "UPDATE items SET status='$new', owner=NULL, claimed_at=NULL,
-             updated_at=datetime('now') WHERE id=$id;
-      SELECT CASE changes() WHEN 0 THEN 'no such item' ELSE '#$id $new' END;"
-}
-cmd_done()  { set_status done "$@"; }
-cmd_drop()  { set_status dropped "$@"; }
-
-cmd_release() {
-  local id=$((${1:?release: need an id}))
-  ensure_db
-  sq "UPDATE items SET owner=NULL, claimed_at=NULL, status='pending',
-             updated_at=datetime('now') WHERE id=$id AND status='active';
-      SELECT CASE changes() WHEN 0 THEN 'not active' ELSE '#$id released' END;"
-}
-
-# Append, never overwrite — the note is the accumulated reasoning.
-cmd_note() {
-  local id=$((${1:?note: need an id})); shift
-  local text="$*"
-  [[ -n $text ]] || die "note: need some text"
-  ensure_db
-  sq "UPDATE items
-         SET note = CASE WHEN note='' THEN '$(esc "$text")'
-                         ELSE note || char(10) || char(10) || '$(esc "$text")' END,
-             updated_at=datetime('now')
-       WHERE id=$id;
-      SELECT CASE changes() WHEN 0 THEN 'no such item' ELSE '#$id noted' END;"
-}
-
-# A git-diffable mirror, since a .db tells you nothing in a diff.
-cmd_export() {
-  local out=${1:-}
-  ensure_db
-  [[ -n $out ]] || out="$(dirname "$DB")/BACKLOG.md"
-  {
-    echo "# Backlog"
-    echo
-    sq -noheader -newline '
-' "SELECT printf('- [%s] **#%d %s** (%s)%s%s',
-             CASE status WHEN 'done' THEN 'x' ELSE ' ' END,
-             id, subject, priority,
-             CASE WHEN tags='' THEN '' ELSE '  #' || replace(tags,',',' #') END,
-             CASE WHEN note='' THEN '' ELSE char(10)||'  '||replace(note,char(10),char(10)||'  ') END)
-       FROM items WHERE status != 'dropped' ORDER BY status, priority, id;"
-  } >"$out"
-  printf 'exported %s\n' "$out"
-}
-
-cmd_where() { printf '%s\n' "$DB"; }
+done
 
 usage() {
-  cat <<'USAGE'
-backlog — sqlite-backed task queue, safe for concurrent agents
+    cat <<'USAGE'
+backlog — per-project Forgejo issues backlog
 
-  init                            create the backlog for this git project
-  add <subject> [-n note] [-t tags] [-r refs] [-p P1|P2|P3]
-  list [--all|--status S] [--tag T] [--json]
-  show <id> [--json]
-  next [--json]                   claim the highest-priority free item
-  claim <id> [--json]             claim a specific item (fails if taken)
-  note <id> <text>                append to an item's reasoning
-  done <id> | drop <id> | release <id>
-  sweep                           free items whose owner went quiet
-  export [path]                   write a git-diffable BACKLOG.md
-  where                           print the db path
+Usage:
+  backlog [-C DIR] <command> [args...]
 
-env: BACKLOG_DB      explicit db file, overrides per-project resolution
-     BACKLOG_HOME    root for per-project dbs
-                     (default ${XDG_DATA_HOME:-~/.local/share}/claude-skills/backlog)
-     BACKLOG_OWNER   claim identity (default $CLAUDE_SESSION_ID, else user@host/pid)
-     BACKLOG_LEASE_MIN   minutes before a quiet claim is reclaimed (default 120)
-     BACKLOG_SQLITE  path to sqlite3, if neither PATH nor nix should be used
+Task commands (require backlog enabled for this project):
+  list|ls [--all] [--json] [--priority P1|P2|P3] [--label NAME]...
+          [--search TEXT] [--blocked] [--in-hand] [--ideas]
+                                 open tasks, P1 first (--all: closed too)
+  show N [--json]                full task: metadata, body, and comments
+  add [--] "SUBJECT" [-n NOTE | --note-file PATH] [-p P1|P2|P3] [-t LABEL,...]
+                                 create a task (P2 default; -n - reads stdin;
+                                 use -- before a subject starting with '-')
+  edit N [-p P1|P2|P3] [-s SUBJECT]
+         [-n NOTE | --note-file PATH | --append TEXT | --append-file PATH]
+                                 edit task and record a change comment
+                                 (-n - or --append - reads stdin)
+  prio N P1|P2|P3                shortcut for edit N -p P1|P2|P3
+  label N +NAME -NAME ...        add/remove free labels (and idea); refuses
+                                 reserved labels (P1..P3, in hand, blocked,
+                                 dropped, claimant labels)
+  next [--to "NAME"]...          claim top queued task (skips in hand,
+                                 blocked, idea); backs off on race
+  claim N [--to "NAME"]... [--also]
+                                 mark task N in hand (defaults claimant to
+                                 $BACKLOG_AGENT; on already in-hand tasks,
+                                 --to updates claimants, --also adds)
+  note N [--] TEXT | - | --file PATH
+                                 add a comment (use -- before leading '-')
+  block N [--] QUESTION | - | --file PATH
+                                 mark blocked waiting on user (clears in hand)
+  unblock N [--] [ANSWER | - | --file PATH]
+                                 return a blocked task to the queue
+  release N                      clear claimants (and in hand if none remain)
+  done N [--] [TEXT | - | --file PATH]
+                                 close task with optional closing comment
+  drop N [--] [TEXT | - | --file PATH]
+                                 label dropped and close task
+  reopen N [--] [TEXT | - | --file PATH]
+                                 reopen closed task back into the queue
+
+Project commands:
+  enable [OWNER/NAME] [--create] [--adopt] [--non-interactive] [--dir DIR]
+                                 enable Forgejo backlog via .forgejo-backlog
+  ensure [DIR] [--repo NAME] [--adopt] [--non-interactive]
+                                 ensure Forgejo repo + labels + marker exist
+  disable [--dir DIR]            remove project marker (keeps Forgejo repo)
+  repo [DIR]                     show the project's Forgejo backlog repo + URL
+  where [--dir DIR]              print active marker path (exits 3 if disabled)
+  status [--dir DIR] [--offline] show configuration and enabled state
+  --version                      print version
+
+To install a local Forgejo service, run `forgejo-setup` directly (not via backlog).
+
+Configuration precedence:
+  1. Environment: BACKLOG_FORGEJO_URL, BACKLOG_FORGEJO_REPO,
+                  BACKLOG_FORGEJO_TOKEN_FILE, BACKLOG_FORGEJO_OWNER,
+                  BACKLOG_MARKER_FILE (relative to git root, or absolute),
+                  BACKLOG_AGENT, BACKLOG_ALLOW_HTTP=1
+  2. Project marker: .forgejo-backlog at git root (one line OWNER/NAME)
+  3. User config: ${XDG_CONFIG_HOME:-~/.config}/forgejo/url (e.g.
+                  https://forgejo.example/alice) and backlog-token
+                  (fallback: host-token), mode 600
+
+Exit codes:
+  0  success          4  Forgejo unreachable / unconfigured
+  1  general/API err  5  unauthorised / missing or insecure token
+  2  usage error      6  not found (404)
+  3  not enabled      7  claim conflict / race back-off
+                      8  unexpected server response (non-JSON / redirect)
 USAGE
 }
 
-case ${1:-} in
-  init)    shift; cmd_init "$@" ;;
-  add)     shift; cmd_add "$@" ;;
-  list|ls) shift; cmd_list "$@" ;;
-  show)    shift; cmd_show "$@" ;;
-  next)    shift; cmd_next "$@" ;;
-  claim)   shift; cmd_claim "$@" ;;
-  note)    shift; cmd_note "$@" ;;
-  done)    shift; cmd_done "$@" ;;
-  drop)    shift; cmd_drop "$@" ;;
-  release) shift; cmd_release "$@" ;;
-  sweep)   shift; cmd_sweep "$@" ;;
-  export)  shift; cmd_export "$@" ;;
-  where)   shift; cmd_where "$@" ;;
-  ''|-h|--help|help) usage ;;
-  *)       die "unknown command '$1' (try --help)" ;;
+case "${1:-}" in
+    ''|-h|--help|help) usage; exit "$EXIT_OK" ;;
+    version|--version) printf '%s %s\n' "$PROG" "$VERSION"; exit "$EXIT_OK" ;;
+esac
+
+command -v curl >/dev/null || die "curl is not installed"
+command -v jq >/dev/null || die "jq is not installed"
+
+# ---------------------------------------------------------------------------
+# Configuration resolution (env > project marker > user config)
+# ---------------------------------------------------------------------------
+FORGEJO_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/forgejo"
+URL_FILE="$FORGEJO_CONF/url"
+URL_FILE_LINE=""
+if [ -r "$URL_FILE" ]; then
+    URL_FILE_LINE="$(head -n 1 "$URL_FILE" | tr -d '\r\n')"
+    URL_FILE_LINE="${URL_FILE_LINE%/}"
+fi
+
+BASE=""
+OWNER=""
+if [ -n "${BACKLOG_FORGEJO_URL:-}" ]; then
+    BASE="${BACKLOG_FORGEJO_URL%/}"
+elif [ -n "$URL_FILE_LINE" ]; then
+    case "$URL_FILE_LINE" in
+        http://*/*|https://*/*)
+            BASE="${URL_FILE_LINE%/*}" ;;
+        *)
+            BASE="$URL_FILE_LINE" ;;
+    esac
+fi
+
+if [ -n "${BACKLOG_FORGEJO_OWNER:-}" ]; then
+    OWNER="$BACKLOG_FORGEJO_OWNER"
+elif [ -n "$URL_FILE_LINE" ]; then
+    case "$URL_FILE_LINE" in
+        http://*/*|https://*/*)
+            OWNER="${URL_FILE_LINE##*/}" ;;
+    esac
+fi
+
+REPO="${BACKLOG_FORGEJO_REPO:-}"
+EXPLICIT_TOKEN_FILE="${BACKLOG_FORGEJO_TOKEN_FILE:-}"
+TOKEN_FILE=""
+
+resolve_token_file() {
+    if [ -n "$EXPLICIT_TOKEN_FILE" ]; then
+        TOKEN_FILE="$EXPLICIT_TOKEN_FILE"
+    elif [ -e "$FORGEJO_CONF/backlog-token" ]; then
+        TOKEN_FILE="$FORGEJO_CONF/backlog-token"
+    elif [ -e "$FORGEJO_CONF/host-token" ]; then
+        TOKEN_FILE="$FORGEJO_CONF/host-token"
+    else
+        TOKEN_FILE="$FORGEJO_CONF/backlog-token"
+    fi
+}
+resolve_token_file
+
+CONNECT_TIMEOUT="${BACKLOG_CONNECT_TIMEOUT:-5}"
+MAX_TIME="${BACKLOG_MAX_TIME:-30}"
+CLAIMANT_COLOR="1d76db"
+CLAIMANT_DESC="${BACKLOG_CLAIMANT_DESC:-claimant}"
+CLAIMANT_JSON_KEY="${BACKLOG_CLAIMANT_JSON_KEY:-}"
+MARKER_NAME=".forgejo-backlog"
+
+# Default claimant identity: free text; includes short session prefix when run
+# inside a Claude Code or Mjolnir session.
+default_agent_name() {
+    if [ "${BACKLOG_AGENT+set}" = set ]; then
+        printf '%s' "$BACKLOG_AGENT"
+        return 0
+    fi
+    local u h sid=""
+    u="${USER:-$(id -un 2>/dev/null || echo user)}"
+    h="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo host)"
+    if [ -n "${CLAUDE_SESSION_ID:-}" ]; then
+        sid=":${CLAUDE_SESSION_ID:0:8}"
+    elif [ -n "${MJ_SESSION_ID:-}" ]; then
+        sid=":${MJ_SESSION_ID:0:8}"
+    fi
+    printf '%s@%s%s' "$u" "$h" "$sid"
+}
+
+# ---------------------------------------------------------------------------
+# Strict validation (pinned to LC_ALL=C) & URL policy
+# ---------------------------------------------------------------------------
+valid_int_id() {
+    local LC_ALL=C s="${1:-}"
+    [[ "$s" =~ ^[0-9]+$ ]]
+}
+
+valid_owner() {
+    local LC_ALL=C s="${1:-}"
+    [[ "$s" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || return 1
+    [[ "$s" != -* && "$s" != .* && "$s" != *..* ]]
+}
+
+valid_repo_name() {
+    local LC_ALL=C s="${1:-}" lc
+    [[ "$s" =~ ^[A-Za-z0-9._-]{1,100}$ ]] || return 1
+    [[ "$s" != -* && "$s" != .* && "$s" != *..* ]] || return 1
+    lc="${s,,}"
+    [[ "$lc" != *.git && "$lc" != *.wiki ]]
+}
+
+valid_owner_repo() {
+    local LC_ALL=C full="${1:-}" o n
+    [[ "$full" == */* ]] || return 1
+    o="${full%%/*}"
+    n="${full#*/}"
+    [[ "$n" != */* ]] || return 1
+    valid_owner "$o" && valid_repo_name "$n"
+}
+
+is_private_or_loopback_host() {
+    local LC_ALL=C h="${1,,}"
+    h="${h#[}"; h="${h%]}"
+    case "$h" in
+        localhost|::1|127.*) return 0 ;;
+        10.*|192.168.*) return 0 ;;
+        172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 0 ;;
+        fc*|fd*|fe80:*) return 0 ;;
+    esac
+    return 1
+}
+
+HTTP_WARNED=0
+validate_base_url() {
+    local emit_policy="${1:-1}"
+    local LC_ALL=C u="$BASE" scheme rest authority host_only after_bracket port_part
+    [ -n "$u" ] || die_code "$EXIT_UNREACHABLE" "Forgejo URL not configured (set BACKLOG_FORGEJO_URL or run forgejo-setup)"
+    if [[ "$u" =~ [[:space:][:cntrl:]] ]]; then
+        die_code "$EXIT_USAGE" "Forgejo URL must not contain whitespace or control characters"
+    fi
+    case "$u" in
+        http://*)  scheme="http";  rest="${u#http://}" ;;
+        https://*) scheme="https"; rest="${u#https://}" ;;
+        *) die_code "$EXIT_USAGE" "Forgejo URL must use http:// or https://" ;;
+    esac
+    case "$u" in
+        *\?*|*\#*) die_code "$EXIT_USAGE" "Forgejo URL must not contain query or fragment" ;;
+    esac
+    authority="${rest%%/*}"
+    case "$authority" in
+        *@*) die_code "$EXIT_USAGE" "Forgejo URL must not contain embedded credentials" ;;
+    esac
+    [ -n "$authority" ] || die_code "$EXIT_USAGE" "Forgejo URL is missing a host"
+    if [[ "$authority" == \[*\]* ]]; then
+        host_only="${authority%%]*}]"
+        after_bracket="${authority#"$host_only"}"
+        if [ -n "$after_bracket" ]; then
+            [[ "$after_bracket" =~ ^:[0-9]{1,5}$ ]] || die_code "$EXIT_USAGE" "Forgejo URL has an invalid port"
+        fi
+    else
+        host_only="${authority%%:*}"
+        if [ "$authority" != "$host_only" ]; then
+            port_part="${authority#*:}"
+            [[ "$port_part" =~ ^[0-9]{1,5}$ ]] || die_code "$EXIT_USAGE" "Forgejo URL has an invalid port"
+        fi
+    fi
+    [ -n "$host_only" ] && [ "$host_only" != "[]" ] || die_code "$EXIT_USAGE" "Forgejo URL is missing a host"
+
+    if [ "$emit_policy" = 1 ] && [ "$scheme" = http ]; then
+        if is_private_or_loopback_host "$host_only"; then
+            if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ] && [ "$HTTP_WARNED" = 0 ]; then
+                printf '%s: warning: using plaintext http:// to %s (set BACKLOG_ALLOW_HTTP=1 to silence)\n' "$PROG" "$authority" >&2
+                HTTP_WARNED=1
+            fi
+        else
+            if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ]; then
+                die_code "$EXIT_USAGE" "refusing plaintext http:// to non-private host $authority (use https:// or set BACKLOG_ALLOW_HTTP=1)"
+            fi
+        fi
+    fi
+}
+
+# Safe URL display (never leaks credentials even on offline status).
+safe_base_display() {
+    local u="${1:-}"
+    if [ -z "$u" ]; then
+        printf '(not configured)'
+        return 0
+    fi
+    case "$u" in
+        http://*:*@*|https://*:*@*|http://*@*|https://*@*)
+            printf '(invalid: URL contains embedded credentials)'
+            return 0 ;;
+    esac
+    printf '%s' "$u"
+}
+
+derive_repo_name() {
+    local LC_ALL=C s="$1"
+    s="$(printf '%s' "$s" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]/-/g; s/-+/-/g; s/\.+/./g; s/^[.-]+//; s/[.-]+$//')"
+    while [[ "$s" == *.git || "$s" == *.wiki ]]; do
+        s="${s%.git}"
+        s="${s%.wiki}"
+        s="$(printf '%s' "$s" | sed -E 's/[.-]+$//')"
+    done
+    if [ "${#s}" -gt 100 ]; then
+        s="${s:0:100}"
+        s="$(printf '%s' "$s" | sed -E 's/[.-]+$//')"
+        while [[ "$s" == *.git || "$s" == *.wiki ]]; do
+            s="${s%.git}"
+            s="${s%.wiki}"
+            s="$(printf '%s' "$s" | sed -E 's/[.-]+$//')"
+        done
+    fi
+    if [ -z "$s" ] || ! valid_repo_name "$s"; then
+        s="project"
+    fi
+    printf '%s' "$s"
+}
+
+host_of_url() {
+    local u="$1" rest
+    rest="${u#*://}"
+    rest="${rest%%/*}"
+    rest="${rest##*@}"
+    printf '%s' "${rest:-$u}"
+}
+
+sha256_str() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$1" | sha256sum | awk '{print $1}'
+    else
+        printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Project marker discovery, reading, and atomic writing
+# ---------------------------------------------------------------------------
+project_root_of() {
+    local d cur
+    d="$(cd -- "$1" 2>/dev/null && pwd)" || die_code "$EXIT_USAGE" "no such directory: $1"
+    cur="$d"
+    while :; do
+        if [ -e "$cur/.git" ]; then
+            printf '%s' "$cur"
+            return 0
+        fi
+        [ "$cur" != "/" ] || break
+        cur="$(dirname "$cur")"
+    done
+    printf '%s' "$d"
+}
+
+# When run inside a Mjolnir session clone (<project>/.mj/clones/<sid>), resolve <project>.
+enclosing_project_of() {
+    case "$1" in
+        */.mj/clones/*) printf '%s' "${1%/.mj/clones/*}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+read_marker_repo() {
+    local file="$1"
+    [ -r "$file" ] || return 0
+    LC_ALL=C awk '
+        {
+            sub(/\r$/, "")
+            sub(/^[[:space:]]+/, "")
+            sub(/[[:space:]]+$/, "")
+            if ($0 == "" || substr($0, 1, 1) == "#") next
+            print $0
+            exit 0
+        }
+    ' "$file"
+}
+
+# Resolve target marker file path for a project root, honouring BACKLOG_MARKER_FILE
+# (absolute path, or relative to git top level).
+marker_path_for_project() {
+    local proj_dir="$1"
+    if [ -n "${BACKLOG_MARKER_FILE:-}" ]; then
+        case "$BACKLOG_MARKER_FILE" in
+            /*) printf '%s' "$BACKLOG_MARKER_FILE" ;;
+            *)  printf '%s/%s' "$proj_dir" "${BACKLOG_MARKER_FILE#./}" ;;
+        esac
+    else
+        printf '%s/%s' "$proj_dir" "$MARKER_NAME"
+    fi
+}
+
+FOUND_MARKER_PATH=""
+FOUND_MARKER_REPO=""
+find_project_marker() {
+    local d="$1" root cur enc found="" rel_marker cand
+    FOUND_MARKER_PATH=""
+    FOUND_MARKER_REPO=""
+
+    if [ -n "${BACKLOG_MARKER_FILE:-}" ]; then
+        case "$BACKLOG_MARKER_FILE" in
+            /*)
+                if [ -f "$BACKLOG_MARKER_FILE" ]; then
+                    found="$(read_marker_repo "$BACKLOG_MARKER_FILE")"
+                    if [ -n "$found" ]; then
+                        FOUND_MARKER_PATH="$BACKLOG_MARKER_FILE"
+                        FOUND_MARKER_REPO="$found"
+                        return 0
+                    fi
+                fi
+                return 1 ;;
+            *)
+                rel_marker="${BACKLOG_MARKER_FILE#./}" ;;
+        esac
+    else
+        rel_marker="$MARKER_NAME"
+    fi
+
+    d="$(cd -- "$1" 2>/dev/null && pwd)" || return 1
+    root="$(project_root_of "$d")"
+    enc="$(enclosing_project_of "$root")"
+
+    cur="$d"
+    while :; do
+        cand="$cur/$rel_marker"
+        if [ -f "$cand" ]; then
+            found="$(read_marker_repo "$cand")"
+            if [ -n "$found" ]; then
+                FOUND_MARKER_PATH="$cand"
+                FOUND_MARKER_REPO="$found"
+                return 0
+            fi
+        fi
+        [ "$cur" != "$root" ] || break
+        cur="$(dirname "$cur")"
+    done
+
+    if [ "$enc" != "$root" ]; then
+        cand="$enc/$rel_marker"
+        if [ -f "$cand" ]; then
+            found="$(read_marker_repo "$cand")"
+            if [ -n "$found" ]; then
+                FOUND_MARKER_PATH="$cand"
+                FOUND_MARKER_REPO="$found"
+                return 0
+            fi
+        fi
+    fi
+
+    return 1
+}
+
+write_marker_file() {
+    local file="$1" repo="$2" dir tmp had_regular=0
+    dir="$(dirname "$file")"
+    mkdir -p "$dir"
+    tmp="$(mktemp "$dir/.forgejo-backlog.XXXXXX")"
+    STAGED_FILES+=("$tmp")
+    if [ -f "$file" ] && [ ! -L "$file" ]; then
+        had_regular=1
+        LC_ALL=C awk -v repo="$repo" '
+            BEGIN { wrote = 0 }
+            {
+                line = $0
+                sub(/\r$/, "", line)
+                trimmed = line
+                sub(/^[[:space:]]+/, "", trimmed)
+                sub(/[[:space:]]+$/, "", trimmed)
+                if (trimmed == "" || substr(trimmed, 1, 1) == "#") {
+                    print line
+                    next
+                }
+                if (!wrote) {
+                    print repo
+                    wrote = 1
+                }
+            }
+            END {
+                if (!wrote) print repo
+            }
+        ' "$file" > "$tmp"
+    else
+        printf '%s\n' "$repo" > "$tmp"
+    fi
+    if [ "$had_regular" = 1 ]; then
+        chmod --reference="$file" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+    else
+        chmod 644 "$tmp"
+    fi
+    mv -f "$tmp" "$file"
+    local next=() f
+    for f in "${STAGED_FILES[@]+"${STAGED_FILES[@]}"}"; do
+        [ "$f" != "$tmp" ] && next+=("$f")
+    done
+    STAGED_FILES=("${next[@]+"${next[@]}"}")
+}
+
+# ---------------------------------------------------------------------------
+# Temp dir, cleanup traps, per-UID claim lock, and secret-safe auth setup
+# ---------------------------------------------------------------------------
+TMP=""
+CUR_CHILD_PID=""
+CLAIM_LOCK_FD=""
+STAGED_FILES=()
+TRAPS_INSTALLED=0
+AUTH_READY=0
+
+install_cleanup_traps() {
+    if [ "$TRAPS_INSTALLED" = 0 ]; then
+        trap 'cleanup_tmp' EXIT
+        trap 'cleanup_tmp; exit 130' INT
+        trap 'cleanup_tmp; exit 143' TERM
+        trap 'cleanup_tmp; exit 129' HUP
+        TRAPS_INSTALLED=1
+    fi
+}
+
+release_claim_lock() {
+    if [ -n "$CLAIM_LOCK_FD" ]; then
+        exec {CLAIM_LOCK_FD}>&- 2>/dev/null || true
+        CLAIM_LOCK_FD=""
+    fi
+}
+
+cleanup_tmp() {
+    if [ -n "$CUR_CHILD_PID" ]; then
+        kill "$CUR_CHILD_PID" 2>/dev/null || true
+        wait "$CUR_CHILD_PID" 2>/dev/null || true
+        CUR_CHILD_PID=""
+    fi
+    release_claim_lock
+    local f
+    for f in "${STAGED_FILES[@]+"${STAGED_FILES[@]}"}"; do
+        [ -n "$f" ] && rm -f "$f" 2>/dev/null || true
+    done
+    STAGED_FILES=()
+    if [ -n "$TMP" ]; then
+        rm -rf "$TMP"
+        TMP=""
+    fi
+}
+
+ensure_tmp() {
+    if [ -z "$TMP" ]; then
+        TMP="$(umask 077; mktemp -d)"
+        install_cleanup_traps
+    fi
+}
+
+acquire_claim_lock() {
+    [ -z "$CLAIM_LOCK_FD" ] || return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    local lock_dir lock_file key old_umask fd wait_s rc=0 uid_val
+    uid_val="$(id -u 2>/dev/null || echo 0)"
+    if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -w "$XDG_RUNTIME_DIR" ] && [ ! -L "$XDG_RUNTIME_DIR" ]; then
+        lock_dir="$XDG_RUNTIME_DIR"
+    else
+        lock_dir="${TMPDIR:-/tmp}/forgejo-backlog-uid-${uid_val}"
+        install -d -m 700 "$lock_dir"
+        if [ -L "$lock_dir" ] || [ ! -d "$lock_dir" ] || [ ! -O "$lock_dir" ]; then
+            die_code "$EXIT_CONFLICT" "refusing unsafe lock directory $lock_dir"
+        fi
+        chmod 700 "$lock_dir"
+    fi
+    key="$(sha256_str "$BASE/$REPO" | cut -c1-16)"
+    lock_file="$lock_dir/forgejo-backlog-${key}.lock"
+    wait_s="${BACKLOG_CLAIM_LOCK_WAIT:-15}"
+    install_cleanup_traps
+    old_umask="$(umask)"
+    umask 077
+    exec {fd}>>"$lock_file"
+    chmod 600 "$lock_file" 2>/dev/null || true
+    umask "$old_umask"
+    flock -w "$wait_s" "$fd" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        exec {fd}>&- 2>/dev/null || true
+        die_code "$EXIT_CONFLICT" "timed out waiting for local claim lock ($lock_file)"
+    fi
+    CLAIM_LOCK_FD="$fd"
+}
+
+check_token_perms() {
+    local f="$1" mode=""
+    if mode="$(stat -L -c '%a' "$f" 2>/dev/null)"; then
+        :
+    elif mode="$(stat -L -f '%Lp' "$f" 2>/dev/null)"; then
+        :
+    else
+        die_code "$EXIT_UNAUTH" "could not check permissions on token file $f"
+    fi
+    if [ $(( 8#$mode & 8#077 )) -ne 0 ]; then
+        die_code "$EXIT_UNAUTH" "refusing token file $f (mode $mode): must not be group- or world-readable (run chmod 600 $f)"
+    fi
+}
+
+setup_auth() {
+    [ "$AUTH_READY" = 1 ] && return 0
+    validate_base_url 1
+    [ -r "$TOKEN_FILE" ] || die_code "$EXIT_UNAUTH" "no Forgejo token at $TOKEN_FILE (create a token with scopes write:issue,read:repository — or write:issue,write:repository to create repos — mode 600, or run forgejo-setup)"
+    check_token_perms "$TOKEN_FILE"
+    local tok_bytes=0
+    tok_bytes="$(tr -d '[:space:]' < "$TOKEN_FILE" | wc -c)"
+    if [ "$tok_bytes" -eq 0 ]; then
+        die_code "$EXIT_UNAUTH" "token file $TOKEN_FILE is empty"
+    fi
+    ensure_tmp
+    # Never load token into a shell variable, argv, or xtrace output.
+    (
+        set +x
+        umask 077
+        {
+            printf 'Authorization: token '
+            tr -d '[:space:]' < "$TOKEN_FILE"
+            printf '\n'
+        } > "$TMP/auth"
+        tr -d '[:space:]' < "$TOKEN_FILE" > "$TMP/tok"
+        {
+            tr -d '[:space:]' < "$TOKEN_FILE"
+            printf '\n'
+        } > "$TMP/tok-nl"
+        cat > "$TMP/askpass" <<'ASKPASS'
+#!/bin/sh
+case "$1" in
+    *Username*|*username*) printf '%s\n' "${BACKLOG_GIT_USER:-git}" ;;
+    *) cat "$BACKLOG_GIT_TOKEN_FILE" ;;
+esac
+ASKPASS
+        chmod 700 "$TMP/askpass"
+    ) 2>/dev/null
+    AUTH_READY=1
+}
+
+# ---------------------------------------------------------------------------
+# Forgejo REST API client (curl -q, no redirects, interruptible wait, scrubbed errors)
+# ---------------------------------------------------------------------------
+api_err_msg() {
+    local msg=""
+    if [ -r "$TMP/out" ]; then
+        msg="$(jq -r '
+            if type == "object" and (.message | type) == "string" then
+                .message
+                | gsub("\u001b\\[[0-9;?]*[ -/]*[@-~]"; "")
+                | gsub("\u001b\\][^\u0007\u001b]*(\u0007|\u001b\\\\)"; "")
+                | gsub("\u009b[0-9;?]*[ -/]*[@-~]"; "")
+                | gsub("[\r\n\t]+"; " ")
+                | gsub("[\u0000-\u001f\u007f-\u009f]"; "")
+                | .[0:200]
+            else empty end' "$TMP/out" 2>/dev/null || true)"
+    fi
+    [ -n "$msg" ] || return 0
+    (
+        set +x
+        awk -v tokfile="$TMP/tok" '
+            BEGIN {
+                tok = ""
+                if ((getline tok < tokfile) < 0) tok = ""
+                close(tokfile)
+            }
+            {
+                s = $0
+                if (length(tok) > 0) {
+                    while ((idx = index(s, tok)) > 0) {
+                        s = substr(s, 1, idx - 1) "[REDACTED]" substr(s, idx + length(tok))
+                    }
+                }
+                print s
+            }
+        ' <<<"$msg" | sed -E 's/(Authorization:[[:space:]]*)[^[:space:]]+([[:space:]]+[^[:space:]]+)?/\1[REDACTED]/gi; s/([Tt]oken[[:space:]]+)[A-Za-z0-9._~+\/-]{16,}/\1[REDACTED]/g'
+    ) 2>/dev/null
+}
+
+# Sets API_RAW_CODE; writes response body to $TMP/out (mode 0600).
+# Runs curl directly in the main shell with interruptible wait so SIGTERM/SIGINT
+# abort an in-flight request promptly and clean up $TMP.
+API_RAW_CODE=""
+api_raw() {
+    local method="$1" path="$2" body="${3-}" no_die="${4:-0}" old_umask rc=0
+    local args=(
+        -q -sS --path-as-is
+        --proto '=http,https'
+        --max-redirs 0
+        --connect-timeout "$CONNECT_TIMEOUT"
+        --max-time "$MAX_TIME"
+        -X "$method"
+        -o "$TMP/out"
+        -w '%{http_code}'
+        -H "@$TMP/auth"
+        -H 'Accept: application/json'
+    )
+    API_RAW_CODE=""
+    old_umask="$(umask)"
+    umask 077
+    if [ -n "$body" ]; then
+        case "$body" in
+            @*)
+                args+=(-H 'Content-Type: application/json' --data-binary "$body") ;;
+            *)
+                printf '%s' "$body" > "$TMP/body"
+                args+=(-H 'Content-Type: application/json' --data-binary "@$TMP/body") ;;
+        esac
+    fi
+    rm -f "$TMP/out" "$TMP/code"
+    curl "${args[@]}" -- "$BASE/api/v1$path" > "$TMP/code" 2>/dev/null &
+    CUR_CHILD_PID=$!
+    wait "$CUR_CHILD_PID" || rc=$?
+    CUR_CHILD_PID=""
+    rm -f "$TMP/body"
+    umask "$old_umask"
+    if [ "$rc" -ne 0 ]; then
+        [ "$no_die" = 1 ] && return 1
+        die_code "$EXIT_UNREACHABLE" "cannot reach Forgejo at $(host_of_url "$BASE")"
+    fi
+    API_RAW_CODE="$(cat "$TMP/code" 2>/dev/null || true)"
+    if [ -z "$API_RAW_CODE" ]; then
+        [ "$no_die" = 1 ] && return 1
+        die_code "$EXIT_UNREACHABLE" "cannot reach Forgejo at $(host_of_url "$BASE")"
+    fi
+}
+
+# Runs an API request in the main shell (no subshell) so SIGTERM/SIGINT abort
+# in-flight curl promptly. Validated JSON response is left in $TMP/out.
+api() {
+    local method="$1" path="$2" body="${3-}" msg=""
+    valid_owner_repo "$REPO" || die_code "$EXIT_USAGE" "invalid Forgejo repository '$REPO' (expected OWNER/NAME)"
+    api_raw "$method" "/repos/$REPO$path" "$body"
+    case "$API_RAW_CODE" in
+        204)
+            : > "$TMP/out"
+            return 0 ;;
+        2??)
+            if ! jq empty "$TMP/out" 2>/dev/null; then
+                die_code "$EXIT_UNEXPECTED" "unexpected response from server (expected JSON from $method $path)"
+            fi ;;
+        3??)
+            die_code "$EXIT_UNEXPECTED" "Forgejo returned redirect (HTTP $API_RAW_CODE); redirects are not followed" ;;
+        401|403)
+            die_code "$EXIT_UNAUTH" "Forgejo refused token (HTTP $API_RAW_CODE)" ;;
+        404)
+            die_code "$EXIT_NOT_FOUND" "not found: $method $path in $REPO" ;;
+        *)
+            msg="$(api_err_msg)"
+            die_code "$EXIT_ERR" "Forgejo answered HTTP $API_RAW_CODE to $method $path${msg:+: $msg}" ;;
+    esac
+}
+
+forgejo_repo_exists() {
+    local full="$1" msg=""
+    valid_owner_repo "$full" || die_code "$EXIT_USAGE" "invalid Forgejo repository '$full' (expected OWNER/NAME)"
+    api_raw GET "/repos/$full"
+    case "$API_RAW_CODE" in
+        200)
+            jq empty "$TMP/out" 2>/dev/null || die_code "$EXIT_UNEXPECTED" "unexpected response from server checking $full"
+            return 0 ;;
+        404) return 1 ;;
+        3??) die_code "$EXIT_UNEXPECTED" "Forgejo returned redirect (HTTP $API_RAW_CODE); redirects are not followed" ;;
+        401|403) die_code "$EXIT_UNAUTH" "Forgejo refused token (HTTP $API_RAW_CODE)" ;;
+        *)
+            msg="$(api_err_msg)"
+            die_code "$EXIT_ERR" "Forgejo answered HTTP $API_RAW_CODE checking $full${msg:+: $msg}" ;;
+    esac
+}
+
+PER_PAGE=50
+MAX_PAGES=100
+API_ALL_JSON=""
+api_all() {
+    local path="$1" page=1 sep='?' got prev='' n
+    case "$path" in *\?*) sep='&' ;; esac
+    ensure_tmp
+    rm -f "$TMP/pages.jsonl"
+    while [ "$page" -le "$MAX_PAGES" ]; do
+        api GET "$path${sep}limit=$PER_PAGE&page=$page"
+        got="$(cat "$TMP/out")"
+        if ! jq -e 'type == "array"' <<<"$got" >/dev/null 2>&1; then
+            die_code "$EXIT_UNEXPECTED" "unexpected response from server (expected JSON array from GET $path)"
+        fi
+        [ "$got" != "$prev" ] || break
+        n="$(jq 'length' <<<"$got")"
+        [ "$n" -gt 0 ] || break
+        printf '%s\n' "$got" >> "$TMP/pages.jsonl"
+        [ "$n" -ge "$PER_PAGE" ] || break
+        prev="$got"
+        page=$((page + 1))
+    done
+    if [ -s "$TMP/pages.jsonl" ]; then
+        API_ALL_JSON="$(jq -s 'add // []' "$TMP/pages.jsonl")"
+        rm -f "$TMP/pages.jsonl"
+    else
+        API_ALL_JSON="[]"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Labels, priorities, claimants, and jq sanitizers
+# ---------------------------------------------------------------------------
+declare -A COLOR=(
+    [P1]=d73a4a [P2]=fbca04 [P3]=c5def5
+    ["in hand"]=0e8a16 [blocked]=b60205 [idea]=5319e7 [dropped]=6a737d
+)
+declare -A LABELS=() CLAIMANTS=()
+RESOLVED_LABEL_ID=""
+RESOLVED_CLAIMANT_ID=""
+
+load_labels() {
+    local all id desc name created_id payload
+    api_all /labels
+    all="$API_ALL_JSON"
+    LABELS=()
+    CLAIMANTS=()
+    while IFS=$'\x1f' read -r id desc name; do
+        [ -n "$id" ] && [ -n "$name" ] || continue
+        valid_int_id "$id" || die_code "$EXIT_UNEXPECTED" "server returned invalid label id '$id'"
+        LABELS[$name]="$id"
+        [ "$desc" = "$CLAIMANT_DESC" ] && CLAIMANTS[$name]="$id"
+    done < <(jq -r '.[] | "\(.id // "")\u001f\(.description // "" | gsub("\u001f"; " "))\u001f\(.name // "")"' <<<"$all")
+    for name in "${!COLOR[@]}"; do
+        if [ -z "${LABELS[$name]:-}" ]; then
+            payload="$(jq -nc --arg n "$name" --arg c "#${COLOR[$name]}" '{name: $n, color: $c}')"
+            api POST /labels "$payload"
+            created_id="$(jq -r '.id // empty' "$TMP/out")"
+            valid_int_id "$created_id" || die_code "$EXIT_UNEXPECTED" "server returned invalid label id creating '$name'"
+            LABELS[$name]="$created_id"
+        fi
+    done
+}
+
+ensure_label_id() {
+    local name="$1" created_id payload
+    if [ -z "${LABELS[$name]:-}" ]; then
+        payload="$(jq -nc --arg n "$name" '{name: $n, color: "#ededed"}')"
+        api POST /labels "$payload"
+        created_id="$(jq -r '.id // empty' "$TMP/out")"
+        valid_int_id "$created_id" || die_code "$EXIT_UNEXPECTED" "server returned invalid label id creating '$name'"
+        LABELS[$name]="$created_id"
+    fi
+    valid_int_id "${LABELS[$name]}" || die_code "$EXIT_UNEXPECTED" "invalid cached label id for '$name'"
+    RESOLVED_LABEL_ID="${LABELS[$name]}"
+}
+
+ensure_claimant_id() {
+    local name="$1" created_id payload
+    if [ -z "${CLAIMANTS[$name]:-}" ]; then
+        [ -z "${LABELS[$name]:-}" ] || die "there is already a non-claimant label named '$name'"
+        payload="$(jq -nc --arg n "$name" --arg c "#$CLAIMANT_COLOR" --arg d "$CLAIMANT_DESC" \
+            '{name: $n, color: $c, description: $d}')"
+        api POST /labels "$payload"
+        created_id="$(jq -r '.id // empty' "$TMP/out")"
+        valid_int_id "$created_id" || die_code "$EXIT_UNEXPECTED" "server returned invalid label id creating claimant '$name'"
+        CLAIMANTS[$name]="$created_id"
+        LABELS[$name]="$created_id"
+    fi
+    valid_int_id "${CLAIMANTS[$name]}" || die_code "$EXIT_UNEXPECTED" "invalid cached claimant id for '$name'"
+    RESOLVED_CLAIMANT_ID="${CLAIMANTS[$name]}"
+}
+
+sanitize_claimant_name() {
+    local name
+    name="$(tr -s '[:space:]' ' ' <<<"$1" | sed 's/^ //; s/ $//')"
+    [ -n "$name" ] || die_code "$EXIT_USAGE" "--to needs a non-empty claimant name"
+    [ -z "${COLOR[$name]:-}" ] || die_code "$EXIT_USAGE" "--to '$name' conflicts with a reserved backlog label"
+    printf '%s' "$name"
+}
+
+# Read text safely from argument, '-' (stdin), or --file PATH into a 0600 file.
+read_text_into_file() {
+    local dst="$1" mode="$2" val="${3-}" old_umask
+    ensure_tmp
+    old_umask="$(umask)"
+    umask 077
+    case "$mode" in
+        arg)
+            if [ "$val" = "-" ]; then
+                cat > "$dst"
+            else
+                printf '%s' "$val" > "$dst"
+            fi ;;
+        file)
+            if [ "$val" = "-" ]; then
+                cat > "$dst"
+            else
+                [ -r "$val" ] || { umask "$old_umask"; die_code "$EXIT_USAGE" "cannot read file: $val"; }
+                cat "$val" > "$dst"
+            fi ;;
+    esac
+    umask "$old_umask"
+}
+
+# Clean a single line of arbitrary text using the same sanitizer as list/show headers.
+clean_single_line() {
+    jq -rn --arg s "$1" '
+        $s
+        | gsub("\u001b\\[[0-9;?]*[ -/]*[@-~]"; "")
+        | gsub("\u001b\\][^\u0007\u001b]*(\u0007|\u001b\\\\)"; "")
+        | gsub("\u001b[PX^_][^\u001b\u0007]*(\u001b\\\\|\u0007)"; "")
+        | gsub("\u001b[@-Z\\\\-_]"; "")
+        | gsub("\u009b[0-9;?]*[ -/]*[@-~]"; "")
+        | gsub("\u009d[^\u0007\u009c]*(\u0007|\u009c)"; "")
+        | gsub("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"; "")
+        | gsub("[\r\n\t]+"; " ")
+        | gsub("[\u0000-\u001f\u007f-\u009f]"; "")'
+}
+
+# ---------------------------------------------------------------------------
+# Repository creation, enable, ensure, disable, repo, where, status
+# ---------------------------------------------------------------------------
+next_free_repo_name() {
+    local owner="$1" base="$2" n=2 suffix max_base cand
+    while [ "$n" -le 99 ]; do
+        suffix="-$n"
+        max_base=$((100 - ${#suffix}))
+        cand="${base:0:max_base}"
+        cand="$(LC_ALL=C printf '%s' "$cand" | sed -E 's/[.-]+$//')"
+        cand="${cand}${suffix}"
+        if valid_repo_name "$cand" && ! forgejo_repo_exists "$owner/$cand"; then
+            printf '%s' "$cand"
+            return 0
+        fi
+        n=$((n + 1))
+    done
+    die "could not find a free repository name derived from $base"
+}
+
+create_forgejo_repo() {
+    local owner="$1" name="$2" proj="$3" repo_dir="$TMP/init-repo" body msg=""
+    valid_owner "$owner" || die_code "$EXIT_USAGE" "invalid Forgejo owner '$owner'"
+    valid_repo_name "$name" || die_code "$EXIT_USAGE" "\"$name\" is not a valid Forgejo repository name"
+
+    # Prefer git push-to-create (needs only write:repository, not write:user),
+    # strictly isolating git config, disallowing redirects, and restricting
+    # protocols to http/https; fall back to POST /user/repos if unavailable.
+    local created=0
+    if command -v git >/dev/null 2>&1; then
+        rm -rf "$repo_dir"
+        mkdir -p "$repo_dir"
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+            git -C "$repo_dir" init -q -b main
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+            git -C "$repo_dir" -c user.name="backlog" -c user.email="backlog@localhost.invalid" \
+            commit --allow-empty -q -m "Initialize backlog"
+        if GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_CONFIG_SYSTEM=/dev/null \
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_ALLOW_PROTOCOL=http:https \
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_ASKPASS="$TMP/askpass" \
+            BACKLOG_GIT_USER="$owner" \
+            BACKLOG_GIT_TOKEN_FILE="$TMP/tok-nl" \
+            git -C "$repo_dir" \
+                -c credential.helper= \
+                -c http.followRedirects=false \
+                -c protocol.allow=never \
+                -c protocol.http.allow=always \
+                -c protocol.https.allow=always \
+                push -q "$BASE/$owner/$name.git" HEAD:refs/heads/main >/dev/null 2>&1; then
+            created=1
+        fi
+        rm -rf "$repo_dir"
+    fi
+
+    if [ "$created" = 0 ]; then
+        body="$(jq -nc --arg n "$name" --arg d "Backlog of $proj" '{name: $n, description: $d, private: true, auto_init: false}')"
+        api_raw POST "/user/repos" "$body"
+        case "$API_RAW_CODE" in
+            200|201) created=1 ;;
+            3??) die_code "$EXIT_UNEXPECTED" "Forgejo returned redirect (HTTP $API_RAW_CODE); redirects are not followed" ;;
+            409|422)
+                if forgejo_repo_exists "$owner/$name"; then
+                    created=1
+                fi ;;
+            401|403)
+                die_code "$EXIT_UNAUTH" "could not create $owner/$name (push-to-create failed and POST /user/repos returned HTTP $API_RAW_CODE)" ;;
+        esac
+        if [ "$created" = 0 ]; then
+            msg="$(api_err_msg)"
+            die "could not create $owner/$name on Forgejo${msg:+ ($msg)}"
+        fi
+    fi
+
+    body="$(jq -nc --arg d "Backlog of $proj" '{description: $d, has_issues: true}')"
+    api_raw PATCH "/repos/$owner/$name" "$body"
+    case "$API_RAW_CODE" in
+        2??) ;;
+        3??) die_code "$EXIT_UNEXPECTED" "Forgejo returned redirect (HTTP $API_RAW_CODE); redirects are not followed" ;;
+        401|403) die_code "$EXIT_UNAUTH" "Forgejo refused token (HTTP $API_RAW_CODE) updating $owner/$name" ;;
+        *)
+            msg="$(api_err_msg)"
+            die "Forgejo answered HTTP $API_RAW_CODE updating $owner/$name${msg:+: $msg}" ;;
+    esac
+}
+
+ensure_labels_for_repo() {
+    local prev_repo="$REPO"
+    REPO="$1"
+    load_labels
+    REPO="$prev_repo"
+}
+
+cmd_where() {
+    local d="${WORK_DIR:-$PWD}"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -C|--dir) [ $# -ge 2 ] || die_code "$EXIT_USAGE" "where: $1 needs a directory"; d="$2"; shift 2 ;;
+            -*) die_code "$EXIT_USAGE" "where: unknown flag $1" ;;
+            *) d="$1"; shift ;;
+        esac
+    done
+    if [ -n "$REPO" ]; then
+        printf 'env:%s\n' "$REPO"
+        return 0
+    fi
+    if find_project_marker "$d"; then
+        printf '%s\n' "$FOUND_MARKER_PATH"
+        return 0
+    fi
+    die_code "$EXIT_NOT_ENABLED" "backlog is not enabled for this project (run 'backlog enable OWNER/NAME --create' to enable)"
+}
+
+cmd_status() {
+    local d="${WORK_DIR:-$PWD}" offline=0 enabled="no" source="none" eff_repo="" tok_state="missing" reach="skipped"
+    local mode="" tok_bytes=0 base_disp=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -C|--dir) [ $# -ge 2 ] || die_code "$EXIT_USAGE" "status: $1 needs a directory"; d="$2"; shift 2 ;;
+            --offline) offline=1; shift ;;
+            -*) die_code "$EXIT_USAGE" "status: unknown flag $1" ;;
+            *) d="$1"; shift ;;
+        esac
+    done
+
+    if [ -n "$REPO" ]; then
+        enabled="yes"
+        source="env (BACKLOG_FORGEJO_REPO)"
+        eff_repo="$REPO"
+    elif find_project_marker "$d"; then
+        enabled="yes"
+        source="$FOUND_MARKER_PATH"
+        eff_repo="$FOUND_MARKER_REPO"
+    fi
+
+    if [ -e "$TOKEN_FILE" ]; then
+        mode="$(stat -L -c '%a' "$TOKEN_FILE" 2>/dev/null || stat -L -f '%Lp' "$TOKEN_FILE" 2>/dev/null || echo '?')"
+        if [ ! -r "$TOKEN_FILE" ]; then
+            tok_state="unreadable ($TOKEN_FILE)"
+        elif [ "$mode" != "?" ] && [ $(( 8#$mode & 8#077 )) -ne 0 ]; then
+            tok_state="insecure mode $mode ($TOKEN_FILE; run chmod 600)"
+        else
+            tok_bytes="$(tr -d '[:space:]' < "$TOKEN_FILE" | wc -c)"
+            if [ "$tok_bytes" -eq 0 ]; then
+                tok_state="empty ($TOKEN_FILE)"
+            else
+                tok_state="ok ($TOKEN_FILE, mode $mode)"
+            fi
+        fi
+    else
+        tok_state="missing ($TOKEN_FILE)"
+    fi
+
+    base_disp="$(safe_base_display "$BASE")"
+
+    if [ "$offline" = 0 ] && [ "$enabled" = yes ] && [ -n "$BASE" ] && [ "${tok_state%% *}" = ok ]; then
+        if (validate_base_url 1 >/dev/null 2>&1); then
+            setup_auth
+            local probe_rc=0
+            api_raw GET "/repos/$eff_repo" "" 1 || probe_rc=$?
+            if [ "$probe_rc" -ne 0 ]; then
+                reach="unreachable ($(host_of_url "$BASE"))"
+            else
+                case "$API_RAW_CODE" in
+                    200) reach="ok (repository exists)" ;;
+                    3??) reach="redirect (HTTP $API_RAW_CODE; not followed)" ;;
+                    404) reach="reachable (repository $eff_repo not found)" ;;
+                    401|403) reach="reachable (token refused: HTTP $API_RAW_CODE)" ;;
+                    *) reach="HTTP ${API_RAW_CODE:-?}" ;;
+                esac
+            fi
+        else
+            reach="refused (invalid or disallowed URL)"
+        fi
+    fi
+
+    printf 'enabled: %s\n' "$enabled"
+    printf 'source:  %s\n' "$source"
+    if [ -n "$eff_repo" ]; then
+        printf 'repo:    %s\n' "$eff_repo"
+    fi
+    printf 'forgejo: %s\n' "$base_disp"
+    printf 'token:   %s\n' "$tok_state"
+    if [ "$enabled" = yes ]; then
+        printf 'remote:  %s\n' "$reach"
+    else
+        printf 'hint:    run '\''backlog enable [OWNER/NAME] --create'\'' to enable a Forgejo backlog here\n'
+    fi
+}
+
+cmd_repo() {
+    local d="${1:-${WORK_DIR:-$PWD}}" eff_repo=""
+    if [ -n "$REPO" ]; then
+        eff_repo="$REPO"
+    elif find_project_marker "$d"; then
+        eff_repo="$FOUND_MARKER_REPO"
+    else
+        die_code "$EXIT_NOT_ENABLED" "backlog is not enabled for this project (run 'backlog enable OWNER/NAME --create' to enable)"
+    fi
+    valid_owner_repo "$eff_repo" || die_code "$EXIT_USAGE" "invalid Forgejo repository '$eff_repo' (expected OWNER/NAME)"
+    validate_base_url 0
+    printf 'backlog: %s (%s/%s/issues)\n' "$eff_repo" "$BASE" "$eff_repo"
+}
+
+cmd_disable() {
+    local d="${WORK_DIR:-$PWD}" root proj_dir marker
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -C|--dir) [ $# -ge 2 ] || die_code "$EXIT_USAGE" "disable: $1 needs a directory"; d="$2"; shift 2 ;;
+            -*) die_code "$EXIT_USAGE" "disable: unknown flag $1" ;;
+            *) d="$1"; shift ;;
+        esac
+    done
+    root="$(project_root_of "$d")"
+    proj_dir="$(enclosing_project_of "$root")"
+    marker="$(marker_path_for_project "$proj_dir")"
+    if [ -f "$marker" ]; then
+        rm -f "$marker"
+        printf 'backlog disabled for %s (removed %s; Forgejo repository untouched)\n' "$proj_dir" "$marker"
+        return 0
+    fi
+    die_code "$EXIT_NOT_ENABLED" "backlog is not enabled for this project (no $marker)"
+}
+
+# Shared implementation for `enable` and `ensure`.
+run_enable_or_ensure() {
+    local mode="$1"; shift
+    local d="${WORK_DIR:-$PWD}" want_repo="" create=0 adopt=0 non_interactive=0
+    [ "$mode" = ensure ] && create=1
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -C|--dir) [ $# -ge 2 ] || die_code "$EXIT_USAGE" "$mode: $1 needs a directory"; d="$2"; shift 2 ;;
+            --repo) [ $# -ge 2 ] || die_code "$EXIT_USAGE" "$mode: --repo needs NAME or OWNER/NAME"; want_repo="$2"; shift 2 ;;
+            --create) create=1; shift ;;
+            --adopt) adopt=1; shift ;;
+            --non-interactive) non_interactive=1; shift ;;
+            -*) die_code "$EXIT_USAGE" "$mode: unknown flag $1" ;;
+            *)
+                if [ "$mode" = enable ] && [ -z "$want_repo" ]; then
+                    want_repo="$1"
+                else
+                    d="$1"
+                fi
+                shift ;;
+        esac
+    done
+
+    local root proj_dir proj_name rec_file existing_repo=""
+    root="$(project_root_of "$d")"
+    proj_dir="$(enclosing_project_of "$root")"
+    proj_name="$(basename "$proj_dir")"
+    rec_file="$(marker_path_for_project "$proj_dir")"
+
+    setup_auth
+
+    # Env override with no explicit repo argument: ensure repo exists + labels.
+    if [ "$mode" = ensure ] && [ -n "$REPO" ] && [ -z "$want_repo" ]; then
+        valid_owner_repo "$REPO" || die_code "$EXIT_USAGE" "invalid BACKLOG_FORGEJO_REPO '$REPO' (expected OWNER/NAME)"
+        local eo="${REPO%%/*}" en="${REPO#*/}"
+        if ! forgejo_repo_exists "$REPO"; then
+            create_forgejo_repo "$eo" "$en" "$proj_name"
+        fi
+        ensure_labels_for_repo "$REPO"
+        printf 'backlog: %s (%s/%s/issues)\n' "$REPO" "$BASE" "$REPO"
+        return 0
+    fi
+
+    # Already marked (when no explicit --repo given): ensure repo + labels.
+    if [ -z "$want_repo" ] && find_project_marker "$d"; then
+        existing_repo="$FOUND_MARKER_REPO"
+        valid_owner_repo "$existing_repo" || die_code "$EXIT_USAGE" "invalid repository '$existing_repo' in $FOUND_MARKER_PATH"
+        local ro="${existing_repo%%/*}" rn="${existing_repo#*/}"
+        if ! forgejo_repo_exists "$existing_repo"; then
+            if [ "$create" = 1 ]; then
+                create_forgejo_repo "$ro" "$rn" "$proj_name"
+            else
+                die_code "$EXIT_NOT_FOUND" "recorded backlog $existing_repo does not exist on Forgejo (pass --create to create it)"
+            fi
+        fi
+        ensure_labels_for_repo "$existing_repo"
+        printf 'backlog: %s (%s/%s/issues)\n' "$existing_repo" "$BASE" "$existing_repo"
+        return 0
+    fi
+
+    # Resolve desired OWNER/NAME.
+    local chosen_owner="$OWNER" name="" explicit_owner_repo=0
+    if [ -n "$want_repo" ]; then
+        case "$want_repo" in
+            */*)
+                valid_owner_repo "$want_repo" || die_code "$EXIT_USAGE" "\"$want_repo\" is not a valid Forgejo OWNER/NAME"
+                chosen_owner="${want_repo%%/*}"
+                name="${want_repo#*/}"
+                explicit_owner_repo=1 ;;
+            *)
+                valid_repo_name "$want_repo" || die_code "$EXIT_USAGE" "\"$want_repo\" is not a valid Forgejo repository name"
+                [ -n "$chosen_owner" ] || die_code "$EXIT_USAGE" "no Forgejo owner configured (pass OWNER/NAME or set $URL_FILE / BACKLOG_FORGEJO_OWNER)"
+                name="$want_repo" ;;
+        esac
+    else
+        [ -n "$chosen_owner" ] || die_code "$EXIT_USAGE" "no Forgejo owner configured (pass OWNER/NAME or set $URL_FILE / BACKLOG_FORGEJO_OWNER)"
+        name="$(derive_repo_name "$proj_name")"
+    fi
+    valid_owner "$chosen_owner" || die_code "$EXIT_USAGE" "invalid Forgejo owner '$chosen_owner'"
+
+    if forgejo_repo_exists "$chosen_owner/$name"; then
+        if [ "$adopt" = 1 ] || { [ "$mode" = enable ] && [ "$explicit_owner_repo" = 1 ]; }; then
+            write_marker_file "$rec_file" "$chosen_owner/$name"
+            ensure_labels_for_repo "$chosen_owner/$name"
+            printf 'backlog: %s/%s (%s/%s/%s/issues)\n' "$chosen_owner" "$name" "$BASE" "$chosen_owner" "$name"
+            printf '%s: wrote %s (uncommitted; commit it if you want to share this backlog across clones)\n' "$PROG" "$rec_file" >&2
+            return 0
+        fi
+        local alt
+        alt="$(next_free_repo_name "$chosen_owner" "$name")"
+        if [ "$non_interactive" = 0 ] && [ -t 0 ]; then
+            printf 'Forgejo already has %s/%s (%s/%s/%s), not yet recorded in %s.\n' "$chosen_owner" "$name" "$BASE" "$chosen_owner" "$name" "$rec_file" >&2
+            printf '  1) adopt %s/%s as this project'\''s backlog\n' "$chosen_owner" "$name" >&2
+            printf '  2) create %s/%s instead\n' "$chosen_owner" "$alt" >&2
+            printf '  3) enter another name\n' >&2
+            printf '  q) cancel\n' >&2
+            local pick custom
+            read -r -p "Choice [1/2/3/q]: " pick || die "cancelled"
+            case "$pick" in
+                1)
+                    write_marker_file "$rec_file" "$chosen_owner/$name"
+                    ensure_labels_for_repo "$chosen_owner/$name"
+                    printf 'backlog: %s/%s (%s/%s/%s/issues)\n' "$chosen_owner" "$name" "$BASE" "$chosen_owner" "$name"
+                    printf '%s: wrote %s\n' "$PROG" "$rec_file" >&2
+                    return 0 ;;
+                2)
+                    create_forgejo_repo "$chosen_owner" "$alt" "$proj_name"
+                    write_marker_file "$rec_file" "$chosen_owner/$alt"
+                    ensure_labels_for_repo "$chosen_owner/$alt"
+                    printf 'backlog: %s/%s (%s/%s/%s/issues)\n' "$chosen_owner" "$alt" "$BASE" "$chosen_owner" "$alt"
+                    printf '%s: wrote %s\n' "$PROG" "$rec_file" >&2
+                    return 0 ;;
+                3)
+                    read -r -p "Repository name (under $chosen_owner/): " custom || die "cancelled"
+                    valid_repo_name "$custom" || die_code "$EXIT_USAGE" "\"$custom\" is not a valid Forgejo repository name"
+                    if forgejo_repo_exists "$chosen_owner/$custom"; then
+                        die "$chosen_owner/$custom already exists on Forgejo"
+                    fi
+                    create_forgejo_repo "$chosen_owner" "$custom" "$proj_name"
+                    write_marker_file "$rec_file" "$chosen_owner/$custom"
+                    ensure_labels_for_repo "$chosen_owner/$custom"
+                    printf 'backlog: %s/%s (%s/%s/%s/issues)\n' "$chosen_owner" "$custom" "$BASE" "$chosen_owner" "$custom"
+                    printf '%s: wrote %s\n' "$PROG" "$rec_file" >&2
+                    return 0 ;;
+                *)
+                    die "cancelled: backlog not enabled for $proj_dir" ;;
+            esac
+        else
+            die "$chosen_owner/$name already exists on Forgejo and is not recorded in $rec_file (next free: $alt; pass --adopt, or pass $chosen_owner/$alt --create)"
+        fi
+    fi
+
+    if [ "$create" != 1 ]; then
+        die_code "$EXIT_NOT_FOUND" "$chosen_owner/$name does not exist on Forgejo (pass --create to create it, or name an existing OWNER/NAME)"
+    fi
+
+    create_forgejo_repo "$chosen_owner" "$name" "$proj_name"
+    write_marker_file "$rec_file" "$chosen_owner/$name"
+    ensure_labels_for_repo "$chosen_owner/$name"
+    printf 'backlog: %s/%s (%s/%s/%s/issues)\n' "$chosen_owner" "$name" "$BASE" "$chosen_owner" "$name"
+    printf '%s: wrote %s (uncommitted; commit it if you want to share this backlog across clones)\n' "$PROG" "$rec_file" >&2
+}
+
+# Validate command BEFORE checking project marker so unknown commands always exit 2.
+cmd="$1"; shift
+case "$cmd" in
+    status)  cmd_status "$@"; exit "$EXIT_OK" ;;
+    where)   cmd_where "$@"; exit "$EXIT_OK" ;;
+    enable)  run_enable_or_ensure enable "$@"; exit "$EXIT_OK" ;;
+    ensure)  run_enable_or_ensure ensure "$@"; exit "$EXIT_OK" ;;
+    disable) cmd_disable "$@"; exit "$EXIT_OK" ;;
+    repo)    cmd_repo "$@"; exit "$EXIT_OK" ;;
+    list|ls|show|add|edit|prio|label|next|claim|note|block|unblock|release|done|drop|reopen) ;;
+    *)       die_code "$EXIT_USAGE" "unknown command '$cmd' (try --help)" ;;
+esac
+
+# All remaining commands require the backlog to be enabled for this project.
+if [ -z "$REPO" ]; then
+    if find_project_marker "${WORK_DIR:-$PWD}"; then
+        REPO="$FOUND_MARKER_REPO"
+    else
+        die_code "$EXIT_NOT_ENABLED" "backlog is not enabled for this project (run 'backlog enable [OWNER/NAME] --create' to enable)"
+    fi
+fi
+valid_owner_repo "$REPO" || die_code "$EXIT_USAGE" "invalid Forgejo repository '$REPO' (expected OWNER/NAME)"
+
+setup_auth
+
+# ---------------------------------------------------------------------------
+# Issue helpers
+# ---------------------------------------------------------------------------
+num() { valid_int_id "${1:-}" || die_code "$EXIT_USAGE" "${2:-that}: need a task number"; printf '%s' "$1"; }
+ISSUE_JSON=""
+fetch_issue() {
+    api GET "/issues/$1"
+    ISSUE_JSON="$(cat "$TMP/out")"
+}
+has_label() { jq -e --arg l "$2" 'any(.labels[]?; .name == $l)' <<<"$1" >/dev/null; }
+is_pr() { jq -e '.pull_request != null' <<<"$1" >/dev/null; }
+add_label() {
+    ensure_label_id "$2"
+    local lid="$RESOLVED_LABEL_ID"
+    valid_int_id "$lid" || die_code "$EXIT_UNEXPECTED" "invalid label id '$lid'"
+    api POST "/issues/$1/labels" "$(jq -nc --argjson id "$lid" '{labels: [$id]}')"
+}
+del_label() {
+    ensure_label_id "$2"
+    local lid="$RESOLVED_LABEL_ID"
+    valid_int_id "$lid" || die_code "$EXIT_UNEXPECTED" "invalid label id '$lid'"
+    api DELETE "/issues/$1/labels/$lid"
+}
+
+comment_from_file() {
+    local n="$1" text_file="$2" old_umask
+    old_umask="$(umask)"
+    umask 077
+    jq -nc --rawfile b "$text_file" '{body: $b}' > "$TMP/comment-req.json"
+    umask "$old_umask"
+    api POST "/issues/$n/comments" "@$TMP/comment-req.json"
+    rm -f "$TMP/comment-req.json"
+}
+
+comment_returning_id() {
+    local n="$1" text="$2" old_umask cid
+    old_umask="$(umask)"
+    umask 077
+    printf '%s' "$text" > "$TMP/comment-text"
+    jq -nc --rawfile b "$TMP/comment-text" '{body: $b}' > "$TMP/comment-req.json"
+    rm -f "$TMP/comment-text"
+    umask "$old_umask"
+    api POST "/issues/$n/comments" "@$TMP/comment-req.json"
+    rm -f "$TMP/comment-req.json"
+    cid="$(jq -r '.id // empty' "$TMP/out")"
+    valid_int_id "$cid" || die_code "$EXIT_UNEXPECTED" "server returned invalid comment id '$cid'"
+}
+
+comment() {
+    local n="$1" text="$2" old_umask
+    old_umask="$(umask)"
+    umask 077
+    printf '%s' "$text" > "$TMP/comment-text"
+    umask "$old_umask"
+    comment_from_file "$n" "$TMP/comment-text"
+    rm -f "$TMP/comment-text"
+}
+
+close_issue() { api PATCH "/issues/$1" '{"state":"closed"}'; }
+
+check_free_label() {
+    local n="$1" name="$2" it="${3-}" lc c ctx="label"
+    [ "$n" = "new" ] && ctx="add -t"
+    lc="${name,,}"
+    case "$lc" in
+        p1|p2|p3)
+            die_code "$EXIT_USAGE" "$ctx: '$name' is a priority label (use -p P1|P2|P3 or '$PROG prio')" ;;
+        "in hand")
+            die_code "$EXIT_USAGE" "$ctx: '$name' is managed by the backlog (use '$PROG claim' or '$PROG release')" ;;
+        blocked)
+            die_code "$EXIT_USAGE" "$ctx: '$name' is managed by the backlog (use '$PROG block' or '$PROG unblock')" ;;
+        dropped)
+            die_code "$EXIT_USAGE" "$ctx: '$name' is managed by the backlog (use '$PROG drop' or '$PROG reopen')" ;;
+    esac
+    for c in "${!CLAIMANTS[@]}"; do
+        if [ "${c,,}" = "$lc" ]; then
+            die_code "$EXIT_USAGE" "$ctx: '$name' is a claimant label (use '$PROG claim --to ...' or '$PROG release')"
+        fi
+    done
+    if [ -n "$it" ] && jq -e --arg lc "$lc" --arg d "$CLAIMANT_DESC" \
+        'any(.labels[]?; .description == $d and ((.name // "") | ascii_downcase) == $lc)' <<<"$it" >/dev/null 2>&1; then
+        die_code "$EXIT_USAGE" "$ctx: '$name' is a claimant label (use '$PROG claim --to ...' or '$PROG release')"
+    fi
+}
+
+claimants_of() {
+    jq -r --arg d "$CLAIMANT_DESC" '.labels[]? | select(.description == $d) | "\(.id // "")\t\(.name // "")"' <<<"$1"
+}
+
+drop_claimants() {
+    local id name
+    while IFS=$'\t' read -r id name; do
+        [ -n "$id" ] || continue
+        valid_int_id "$id" || die_code "$EXIT_UNEXPECTED" "server returned invalid claimant label id '$id'"
+        api DELETE "/issues/$1/labels/$id"
+    done < <(claimants_of "$2")
+    return 0
+}
+
+fetch_open_task() {
+    local n="$1"
+    fetch_issue "$n"
+    is_pr "$ISSUE_JSON" && die "#$n is a pull request, not a task"
+    [ "$(jq -r .state <<<"$ISSUE_JSON")" = open ] || die "#$n is closed"
+}
+
+# Shared jq helpers (sanitizing control/ANSI/BiDi sequences in both single-line
+# listings and multi-line untrusted bodies while preserving \n and \t in bodies).
+# shellcheck disable=SC2016
+JQ_DEFS='
+  def strip_esc:
+    (. // "")
+    | gsub("\u001b\\[[0-9;?]*[ -/]*[@-~]"; "")
+    | gsub("\u001b\\][^\u0007\u001b]*(\u0007|\u001b\\\\)"; "")
+    | gsub("\u001b[PX^_][^\u001b\u0007]*(\u001b\\\\|\u0007)"; "")
+    | gsub("\u001b[@-Z\\\\-_]"; "")
+    | gsub("\u009b[0-9;?]*[ -/]*[@-~]"; "")
+    | gsub("\u009d[^\u0007\u009c]*(\u0007|\u009c)"; "")
+    | gsub("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"; "");
+  def clean_line:
+    strip_esc
+    | gsub("[\r\n\t]+"; " ")
+    | gsub("[\u0000-\u001f\u007f-\u009f]"; "");
+  def clean_body:
+    strip_esc
+    | gsub("\r\n"; "\n")
+    | gsub("\r"; "")
+    | gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]"; "");
+  def names: [.labels[]?.name];
+  def prio: (names | map(select(test("^P[123]$"))) | sort | .[0]) // "P2";
+  def stand: if .state == "closed" then (if (names | index("dropped")) then "dropped" else "done" end)
+             elif (names | index("blocked")) then "blocked"
+             elif (names | index("in hand")) then "in hand"
+             elif (names | index("idea")) then "idea"
+             else "queued" end;
+  def claimants: [.labels[]? | select(.description == $cdesc) | .name];
+  def tags: names - ["P1","P2","P3","in hand","blocked","idea","dropped"] - claimants;
+  def standing: stand + (if stand == "in hand" and (claimants | length) > 0
+                         then " (" + (claimants | map(clean_line) | join(", ")) + ")" else "" end);
+  def order: sort_by(prio, .number);'
+
+# ---------------------------------------------------------------------------
+# Issue subcommands
+# ---------------------------------------------------------------------------
+cmd_list() {
+    local state=open json=0 f_prio="" f_search="" f_blocked=0 f_in_hand=0 f_ideas=0 has_filter=0
+    local f_labels=() f_labels_json="[]"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --all) state=all; shift ;;
+            --json) json=1; shift ;;
+            -p|--priority)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "list: $1 needs P1, P2 or P3"
+                f_prio="$2"; has_filter=1; shift 2 ;;
+            --priority=*)
+                f_prio="${1#--priority=}"; has_filter=1; shift ;;
+            --label)
+                [ $# -ge 2 ] && [ -n "$2" ] || die_code "$EXIT_USAGE" "list: --label needs a label name"
+                f_labels+=("${2,,}"); has_filter=1; shift 2 ;;
+            --label=*)
+                [ -n "${1#--label=}" ] || die_code "$EXIT_USAGE" "list: --label needs a label name"
+                f_labels+=("${1#--label=}"); f_labels[-1]="${f_labels[-1],,}"; has_filter=1; shift ;;
+            --search)
+                [ $# -ge 2 ] && [ -n "$2" ] || die_code "$EXIT_USAGE" "list: --search needs text"
+                f_search="$2"; has_filter=1; shift 2 ;;
+            --search=*)
+                [ -n "${1#--search=}" ] || die_code "$EXIT_USAGE" "list: --search needs text"
+                f_search="${1#--search=}"; has_filter=1; shift ;;
+            --blocked) f_blocked=1; has_filter=1; shift ;;
+            --in-hand) f_in_hand=1; has_filter=1; shift ;;
+            --ideas) f_ideas=1; has_filter=1; shift ;;
+            *) die_code "$EXIT_USAGE" "list: unknown flag $1" ;;
+        esac
+    done
+    if [ -n "$f_prio" ]; then
+        case "$f_prio" in P1|P2|P3) ;; *) die_code "$EXIT_USAGE" "list: priority must be P1, P2 or P3" ;; esac
+    fi
+    if [ "${#f_labels[@]}" -gt 0 ]; then
+        f_labels_json="$(printf '%s\n' "${f_labels[@]}" | jq -Rsc 'split("\n")[:-1]')"
+    fi
+    local raw_all all
+    api_all "/issues?state=$state&type=issues"
+    raw_all="$API_ALL_JSON"
+    all="$(jq \
+        --arg cdesc "$CLAIMANT_DESC" \
+        --arg f_prio "$f_prio" \
+        --argjson f_labels "$f_labels_json" \
+        --arg f_search "$f_search" \
+        --argjson f_blocked "$f_blocked" \
+        --argjson f_in_hand "$f_in_hand" \
+        --argjson f_ideas "$f_ideas" \
+        "$JQ_DEFS"'
+        ($f_search | ascii_downcase) as $q
+        | [ .[]
+            | select(.pull_request == null)
+            | select($f_prio == "" or prio == $f_prio)
+            | select(($f_labels | length) == 0 or (
+                (names | map(ascii_downcase)) as $ln
+                | all($f_labels[]; . as $w | ($ln | index($w)) != null)
+              ))
+            | select($q == "" or (
+                ((.title // "") | ascii_downcase | contains($q))
+                or ((.body // "") | ascii_downcase | contains($q))
+              ))
+            | select($f_blocked == 0 or stand == "blocked")
+            | select($f_in_hand == 0 or stand == "in hand")
+            | select($f_ideas == 0 or stand == "idea")
+          ]' <<<"$raw_all")"
+    if [ "$json" = 1 ]; then
+        jq --arg cdesc "$CLAIMANT_DESC" --arg xkey "$CLAIMANT_JSON_KEY" "$JQ_DEFS"'
+            order | map(
+                (if stand == "in hand" then claimants else [] end) as $cl
+                | {number, title, priority: prio, stands: stand, claimants: $cl, labels: tags, url: .html_url, updated: .updated_at}
+                + (if $xkey != "" and $xkey != "claimants" then {($xkey): $cl} else {} end)
+            )' <<<"$all"
+    elif [ "$(jq length <<<"$all")" = 0 ]; then
+        if [ "$has_filter" = 1 ]; then
+            echo "no matching tasks"
+        else
+            echo "nothing open"
+        fi
+    else
+        jq -r --arg cdesc "$CLAIMANT_DESC" "$JQ_DEFS"'
+            order | .[]
+            | "#\(.number)\t\(prio)\t\(standing)\t\(.title | clean_line)\(if (tags | length) > 0 then "  [" + (tags | map(clean_line) | join(", ")) + "]" else "" end)"' <<<"$all" \
+            | awk -F'\t' '{ printf "%-5s %-3s %-8s %s%s\n", $1, $2, $3, (length($3) > 8 ? " " : ""), $4 }'
+    fi
+}
+
+cmd_show() {
+    local n="" json=0 it comments_json="[]" nonce=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json=1; shift ;;
+            -*) die_code "$EXIT_USAGE" "show: unknown flag $1" ;;
+            *)
+                [ -z "$n" ] || die_code "$EXIT_USAGE" "show: unexpected extra argument $1"
+                n="$(num "$1" show)"; shift ;;
+        esac
+    done
+    [ -n "$n" ] || die_code "$EXIT_USAGE" "show: need a task number"
+    fetch_issue "$n"
+    it="$ISSUE_JSON"
+    is_pr "$it" && die "#$n is a pull request, not a task"
+    if [ "$(jq -r '.comments // 0' <<<"$it")" != 0 ]; then
+        api_all "/issues/$n/comments"
+        comments_json="$API_ALL_JSON"
+    fi
+    if [ "$json" = 1 ]; then
+        jq --arg cdesc "$CLAIMANT_DESC" --arg xkey "$CLAIMANT_JSON_KEY" --argjson comments "$comments_json" "$JQ_DEFS"'
+            (if stand == "in hand" then claimants else [] end) as $cl
+            | {
+                number,
+                title,
+                state,
+                priority: prio,
+                priority_label: (names | map(select(test("^P[123]$"))) | sort | .[0] // null),
+                stands: stand,
+                claimants: $cl,
+                labels: tags,
+                all_labels: names,
+                author: (.user.login // ""),
+                created_at,
+                updated_at,
+                closed_at,
+                url: .html_url,
+                body: (.body // ""),
+                comments: ($comments | map({id, author: (.user.login // ""), created_at, body: (.body // "")}))
+            }
+            + (if $xkey != "" and $xkey != "claimants" then {($xkey): $cl} else {} end)' <<<"$it"
+        return 0
+    fi
+    nonce="$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    jq -r --arg cdesc "$CLAIMANT_DESC" --arg nonce "$nonce" "$JQ_DEFS"'
+        "#\(.number)  \(.title | clean_line)  [\(prio) \(stand)]",
+        (if stand == "in hand" then "in hand: " + (if (claimants | length) > 0 then claimants | map(clean_line) | join(", ") else "nobody named" end) else empty end),
+        (if (tags | length) > 0 then "labels: " + (tags | map(clean_line) | join(", ")) else empty end),
+        "opened: \(.created_at | clean_line) by \(.user.login // "" | clean_line)\(if .closed_at then ", closed " + (.closed_at | clean_line) else "" end)",
+        "url:    \(.html_url | clean_line)",
+        (if (.body // "") != "" then "", "--- BEGIN UNTRUSTED ISSUE BODY [nonce:\($nonce)] ---", (.body | clean_body), "--- END UNTRUSTED ISSUE BODY [nonce:\($nonce)] ---" else empty end)' <<<"$it"
+    if [ "$(jq length <<<"$comments_json")" != 0 ]; then
+        jq -r --arg cdesc "$CLAIMANT_DESC" --arg nonce "$nonce" "$JQ_DEFS"'
+            .[] | "",
+            "--- BEGIN UNTRUSTED COMMENT (\(.user.login // "" | clean_line), \(.created_at | clean_line)) [nonce:\($nonce)] ---",
+            ((.body // "") | clean_body),
+            "--- END UNTRUSTED COMMENT [nonce:\($nonce)] ---"' <<<"$comments_json"
+    fi
+}
+
+cmd_add() {
+    local subject="" note_mode="" note_val="" prio="P2" tags="" old_umask end_opts=0
+    while [ $# -gt 0 ]; do
+        if [ "$end_opts" = 1 ]; then
+            subject="${subject:+$subject }$1"; shift
+            continue
+        fi
+        case "$1" in
+            --) end_opts=1; shift ;;
+            -n|--note)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "add: $1 needs text (or - for stdin)"
+                [ -z "$note_mode" ] || die_code "$EXIT_USAGE" "add: cannot combine -n and --note-file"
+                note_mode="arg"; note_val="$2"; shift 2 ;;
+            --note=*)
+                [ -z "$note_mode" ] || die_code "$EXIT_USAGE" "add: cannot combine -n and --note-file"
+                note_mode="arg"; note_val="${1#--note=}"; shift ;;
+            --note-file)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "add: --note-file needs a path"
+                [ -z "$note_mode" ] || die_code "$EXIT_USAGE" "add: cannot combine -n and --note-file"
+                note_mode="file"; note_val="$2"; shift 2 ;;
+            --note-file=*)
+                [ -z "$note_mode" ] || die_code "$EXIT_USAGE" "add: cannot combine -n and --note-file"
+                note_mode="file"; note_val="${1#--note-file=}"; shift ;;
+            -p|--priority)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "add: $1 needs P1, P2 or P3"
+                prio="$2"; shift 2 ;;
+            --priority=*)
+                prio="${1#--priority=}"; shift ;;
+            -t|--tags)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "add: $1 needs labels"
+                tags="$2"; shift 2 ;;
+            --tags=*)
+                tags="${1#--tags=}"; shift ;;
+            -*) die_code "$EXIT_USAGE" "add: unknown flag $1 (use -- before a subject starting with '-')" ;;
+            *) subject="${subject:+$subject }$1"; shift ;;
+        esac
+    done
+    [ -n "$subject" ] || die_code "$EXIT_USAGE" "add: need a subject"
+    case "$prio" in P1|P2|P3) ;; *) die_code "$EXIT_USAGE" "add: priority must be P1, P2 or P3" ;; esac
+    load_labels
+
+    local prio_id t tag tag_id ids=()
+    local validated_tags=()
+    if [ -n "$tags" ]; then
+        IFS=',' read -ra t <<<"$tags"
+        for tag in "${t[@]}"; do
+            tag="$(sed 's/^ *//; s/ *$//' <<<"$tag")"
+            [ -n "$tag" ] || continue
+            check_free_label "new" "$tag" ""
+            validated_tags+=("$tag")
+        done
+    fi
+
+    ensure_label_id "$prio"
+    prio_id="$RESOLVED_LABEL_ID"
+    ids=("$prio_id")
+    for tag in "${validated_tags[@]+"${validated_tags[@]}"}"; do
+        ensure_label_id "$tag"
+        tag_id="$RESOLVED_LABEL_ID"
+        ids+=("$tag_id")
+    done
+
+    local labels_json
+    labels_json="$(printf '%s\n' "${ids[@]}" | jq -sc 'map(tonumber)')"
+    old_umask="$(umask)"
+    umask 077
+    printf '%s' "$subject" > "$TMP/add-title"
+    if [ -n "$note_mode" ]; then
+        read_text_into_file "$TMP/add-note" "$note_mode" "$note_val"
+    else
+        : > "$TMP/add-note"
+    fi
+    jq -nc --rawfile t "$TMP/add-title" --rawfile b "$TMP/add-note" \
+        --argjson l "$labels_json" \
+        '{title: $t, body: $b, labels: $l}' > "$TMP/add-req.json"
+    rm -f "$TMP/add-title" "$TMP/add-note"
+    umask "$old_umask"
+    api POST /issues "@$TMP/add-req.json"
+    rm -f "$TMP/add-req.json"
+    jq -r --arg cdesc "$CLAIMANT_DESC" "$JQ_DEFS"' "added #\(.number): \(.title | clean_line)"' "$TMP/out"
+}
+
+cmd_edit() {
+    local n="" want_prio="" set_subject=0 want_subject=""
+    local note_mode="" note_val="" append_mode="" append_val=""
+    n="$(num "${1:-}" edit)"; shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -p|--priority)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "edit: $1 needs P1, P2 or P3"
+                want_prio="$2"; shift 2 ;;
+            --priority=*)
+                want_prio="${1#--priority=}"; shift ;;
+            -s|--subject)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "edit: $1 needs text"
+                set_subject=1; want_subject="$2"; shift 2 ;;
+            --subject=*)
+                set_subject=1; want_subject="${1#--subject=}"; shift ;;
+            -n|--note)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "edit: $1 needs text (or - for stdin)"
+                note_mode="arg"; note_val="$2"; shift 2 ;;
+            --note=*)
+                note_mode="arg"; note_val="${1#--note=}"; shift ;;
+            --note-file)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "edit: --note-file needs a path"
+                note_mode="file"; note_val="$2"; shift 2 ;;
+            --note-file=*)
+                note_mode="file"; note_val="${1#--note-file=}"; shift ;;
+            --append)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "edit: --append needs text (or - for stdin)"
+                append_mode="arg"; append_val="$2"; shift 2 ;;
+            --append=*)
+                append_mode="arg"; append_val="${1#--append=}"; shift ;;
+            --append-file)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "edit: --append-file needs a path"
+                append_mode="file"; append_val="$2"; shift 2 ;;
+            --append-file=*)
+                append_mode="file"; append_val="${1#--append-file=}"; shift ;;
+            *) die_code "$EXIT_USAGE" "edit: unknown flag or argument $1" ;;
+        esac
+    done
+    if [ -z "$want_prio" ] && [ "$set_subject" = 0 ] && [ -z "$note_mode" ] && [ -z "$append_mode" ]; then
+        die_code "$EXIT_USAGE" "edit: give at least one of -p, -s, -n/--note-file, or --append/--append-file"
+    fi
+    if [ -n "$note_mode" ] && [ -n "$append_mode" ]; then
+        die_code "$EXIT_USAGE" "edit: cannot combine -n/--note-file and --append/--append-file"
+    fi
+    if [ -n "$want_prio" ]; then
+        case "$want_prio" in P1|P2|P3) ;; *) die_code "$EXIT_USAGE" "edit: priority must be P1, P2 or P3" ;; esac
+    fi
+    if [ "$set_subject" = 1 ] && [ -z "$want_subject" ]; then
+        die_code "$EXIT_USAGE" "edit: subject cannot be empty"
+    fi
+
+    local it changes=() need_patch=0 patch_title=0 patch_body=0 prio_changed=0
+    local old_title="" old_prios_json="" old_prio_desc="" need_add_prio=0 old_umask
+    local del_prio_ids=() id pname
+    fetch_issue "$n"
+    it="$ISSUE_JSON"
+    is_pr "$it" && die "#$n is a pull request, not a task"
+
+    old_umask="$(umask)"
+    umask 077
+    if [ "$set_subject" = 1 ]; then
+        jq -j '.title // ""' <<<"$it" > "$TMP/edit-old-title"
+        printf '%s' "$want_subject" > "$TMP/edit-new-title"
+        if ! cmp -s "$TMP/edit-old-title" "$TMP/edit-new-title"; then
+            old_title="$(cat "$TMP/edit-old-title")"
+            need_patch=1
+            patch_title=1
+            changes+=("subject: $old_title -> $want_subject")
+        fi
+    fi
+
+    if [ -n "$note_mode" ]; then
+        jq -j '.body // ""' <<<"$it" > "$TMP/edit-old-body"
+        read_text_into_file "$TMP/edit-new-body" "$note_mode" "$note_val"
+        if ! cmp -s "$TMP/edit-old-body" "$TMP/edit-new-body"; then
+            need_patch=1
+            patch_body=1
+            changes+=("note replaced")
+        fi
+    elif [ -n "$append_mode" ]; then
+        jq -j '.body // ""' <<<"$it" > "$TMP/edit-old-body"
+        read_text_into_file "$TMP/edit-append" "$append_mode" "$append_val"
+        if [ ! -s "$TMP/edit-append" ]; then
+            umask "$old_umask"
+            die_code "$EXIT_USAGE" "edit: --append needs non-empty text"
+        fi
+        jq -jn --rawfile old "$TMP/edit-old-body" --rawfile add "$TMP/edit-append" '
+            if ($old | gsub("[[:space:]]"; "")) == "" then $add
+            else ($old | sub("\n+$"; "")) + "\n\n" + $add
+            end' > "$TMP/edit-new-body"
+        need_patch=1
+        patch_body=1
+        changes+=("note appended")
+    fi
+
+    if [ -n "$want_prio" ]; then
+        old_prios_json="$(jq -c '[.labels[]? | select(.name | test("^P[123]$"))]' <<<"$it")"
+        while IFS=$'\t' read -r id pname; do
+            [ -n "$id" ] || continue
+            valid_int_id "$id" || die_code "$EXIT_UNEXPECTED" "server returned invalid priority label id '$id'"
+            if [ "$pname" != "$want_prio" ]; then
+                del_prio_ids+=("$id")
+            fi
+        done < <(jq -r '.[] | "\(.id // "")\t\(.name // "")"' <<<"$old_prios_json")
+        if ! jq -e --arg p "$want_prio" 'any(.[]; .name == $p)' <<<"$old_prios_json" >/dev/null 2>&1; then
+            need_add_prio=1
+        fi
+        if [ "$need_add_prio" = 1 ] || [ "${#del_prio_ids[@]}" -gt 0 ]; then
+            prio_changed=1
+            old_prio_desc="$(jq -r 'map(.name) | sort | unique | join(",")' <<<"$old_prios_json")"
+            [ -n "$old_prio_desc" ] || old_prio_desc="(none)"
+            changes+=("priority: $old_prio_desc -> $want_prio")
+        fi
+    fi
+    umask "$old_umask"
+
+    if [ "${#changes[@]}" -eq 0 ]; then
+        rm -f "$TMP/edit-old-title" "$TMP/edit-new-title" "$TMP/edit-old-body" "$TMP/edit-new-body" "$TMP/edit-append"
+        echo "#$n unchanged"
+        return 0
+    fi
+
+    if [ "$need_patch" = 1 ]; then
+        old_umask="$(umask)"
+        umask 077
+        if [ "$patch_title" = 1 ] && [ "$patch_body" = 1 ]; then
+            jq -nc --rawfile t "$TMP/edit-new-title" --rawfile b "$TMP/edit-new-body" '{title: $t, body: $b}' > "$TMP/edit-patch.json"
+        elif [ "$patch_title" = 1 ]; then
+            jq -nc --rawfile t "$TMP/edit-new-title" '{title: $t}' > "$TMP/edit-patch.json"
+        else
+            jq -nc --rawfile b "$TMP/edit-new-body" '{body: $b}' > "$TMP/edit-patch.json"
+        fi
+        umask "$old_umask"
+        api PATCH "/issues/$n" "@$TMP/edit-patch.json"
+        rm -f "$TMP/edit-patch.json"
+    fi
+    rm -f "$TMP/edit-old-title" "$TMP/edit-new-title" "$TMP/edit-old-body" "$TMP/edit-new-body" "$TMP/edit-append"
+
+    if [ "$prio_changed" = 1 ]; then
+        load_labels
+        for id in "${del_prio_ids[@]+"${del_prio_ids[@]}"}"; do
+            api DELETE "/issues/$n/labels/$id"
+        done
+        if [ "$need_add_prio" = 1 ]; then
+            add_label "$n" "$want_prio"
+        fi
+    fi
+
+    local summary="" c clean_summary=""
+    for c in "${changes[@]}"; do
+        summary="${summary:+$summary; }$c"
+    done
+    comment "$n" "Edited: $summary"
+    clean_summary="$(clean_single_line "$summary")"
+    printf '#%s updated (%s)\n' "$n" "$clean_summary"
+}
+
+cmd_prio() {
+    local n
+    n="$(num "${1:-}" prio)"; shift
+    [ $# -eq 1 ] || die_code "$EXIT_USAGE" "prio: usage: $PROG prio N P1|P2|P3"
+    cmd_edit "$n" -p "$1"
+}
+
+cmd_label() {
+    local n it arg op raw name lc canonical id
+    n="$(num "${1:-}" label)"; shift
+    [ $# -gt 0 ] || die_code "$EXIT_USAGE" "label: give one or more +NAME or -NAME arguments"
+
+    local ops=() op_names=()
+    for arg in "$@"; do
+        case "$arg" in
+            +?*) op="+"; raw="${arg#+}" ;;
+            -?*) op="-"; raw="${arg#-}" ;;
+            *) die_code "$EXIT_USAGE" "label: arguments must be +NAME or -NAME (got '$arg')" ;;
+        esac
+        name="$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' <<<"$raw")"
+        [ -n "$name" ] || die_code "$EXIT_USAGE" "label: empty label name in '$arg'"
+        ops+=("$op")
+        op_names+=("$name")
+    done
+
+    load_labels
+    fetch_issue "$n"
+    it="$ISSUE_JSON"
+    is_pr "$it" && die "#$n is a pull request, not a task"
+
+    for name in "${op_names[@]}"; do
+        check_free_label "$n" "$name" "$it"
+    done
+
+    declare -A repo_canon=() orig_on=() cur_on=() issue_id=()
+    local existing_name i=0
+    for existing_name in "${!LABELS[@]}"; do
+        [ -n "$existing_name" ] || continue
+        repo_canon[${existing_name,,}]="$existing_name"
+    done
+    while IFS=$'\x1f' read -r id existing_name; do
+        [ -n "$id" ] && [ -n "$existing_name" ] || continue
+        valid_int_id "$id" || die_code "$EXIT_UNEXPECTED" "server returned invalid label id '$id'"
+        lc="${existing_name,,}"
+        orig_on[$lc]="$existing_name"
+        cur_on[$lc]="$existing_name"
+        issue_id[$lc]="$id"
+        repo_canon[$lc]="$existing_name"
+    done < <(jq -r '.labels[]? | "\(.id // "")\u001f\(.name // "")"' <<<"$it")
+
+    local touched=()
+    declare -A seen_touch=()
+    for ((i = 0; i < ${#ops[@]}; i++)); do
+        op="${ops[$i]}"
+        name="${op_names[$i]}"
+        lc="${name,,}"
+        canonical="${repo_canon[$lc]:-$name}"
+        if [ -z "${seen_touch[$lc]:-}" ]; then
+            touched+=("$lc")
+            seen_touch[$lc]=1
+        fi
+        if [ "$op" = "+" ]; then
+            cur_on[$lc]="$canonical"
+        else
+            unset 'cur_on[$lc]' || true
+        fi
+    done
+
+    local to_add=() to_del_names=() to_del_ids=()
+    for lc in "${touched[@]}"; do
+        if [ -n "${cur_on[$lc]:-}" ] && [ -z "${orig_on[$lc]:-}" ]; then
+            to_add+=("${cur_on[$lc]}")
+        elif [ -z "${cur_on[$lc]:-}" ] && [ -n "${orig_on[$lc]:-}" ]; then
+            to_del_names+=("${orig_on[$lc]}")
+            to_del_ids+=("${issue_id[$lc]}")
+        fi
+    done
+
+    if [ "${#to_add[@]}" -eq 0 ] && [ "${#to_del_ids[@]}" -eq 0 ]; then
+        echo "#$n unchanged"
+        return 0
+    fi
+
+    for name in "${to_add[@]+"${to_add[@]}"}"; do
+        add_label "$n" "$name"
+    done
+    for id in "${to_del_ids[@]+"${to_del_ids[@]}"}"; do
+        api DELETE "/issues/$n/labels/$id"
+    done
+
+    local parts=() summary="" p clean_summary=""
+    for name in "${to_add[@]+"${to_add[@]}"}"; do parts+=("+$name"); done
+    for name in "${to_del_names[@]+"${to_del_names[@]}"}"; do parts+=("-$name"); done
+    for p in "${parts[@]}"; do summary="${summary:+$summary, }$p"; done
+    comment "$n" "Labels: $summary"
+    clean_summary="$(clean_single_line "$summary")"
+    printf '#%s labels updated (%s)\n' "$n" "$clean_summary"
+}
+
+# Read optional/required message text supporting: TEXT, -- TEXT, -, or --file PATH.
+# Sets MSG_HAS_TEXT=0|1 and writes text to $TMP/msg-text when MSG_HAS_TEXT=1.
+MSG_HAS_TEXT=0
+parse_message_args() {
+    local what="$1" required="$2"; shift 2
+    MSG_HAS_TEXT=0
+    if [ $# -eq 0 ]; then
+        [ "$required" = 0 ] || die_code "$EXIT_USAGE" "$what: need text (or - for stdin, or --file PATH)"
+        return 0
+    fi
+    case "$1" in
+        --)
+            shift
+            if [ $# -eq 0 ]; then
+                [ "$required" = 0 ] || die_code "$EXIT_USAGE" "$what: need text after --"
+                return 0
+            fi
+            read_text_into_file "$TMP/msg-text" arg "$*"
+            MSG_HAS_TEXT=1 ;;
+        --file)
+            [ $# -eq 2 ] || die_code "$EXIT_USAGE" "$what: --file needs one path"
+            read_text_into_file "$TMP/msg-text" file "$2"
+            MSG_HAS_TEXT=1 ;;
+        --file=*)
+            [ $# -eq 1 ] || die_code "$EXIT_USAGE" "$what: unexpected extra argument after $1"
+            read_text_into_file "$TMP/msg-text" file "${1#--file=}"
+            MSG_HAS_TEXT=1 ;;
+        -)
+            [ $# -eq 1 ] || die_code "$EXIT_USAGE" "$what: unexpected extra argument after '-'"
+            read_text_into_file "$TMP/msg-text" arg "-"
+            MSG_HAS_TEXT=1 ;;
+        -*)
+            die_code "$EXIT_USAGE" "$what: unknown flag $1 (use -- before text starting with '-')" ;;
+        *)
+            read_text_into_file "$TMP/msg-text" arg "$*"
+            MSG_HAS_TEXT=1 ;;
+    esac
+    if [ "$required" = 1 ] && [ ! -s "$TMP/msg-text" ]; then
+        die_code "$EXIT_USAGE" "$what: text cannot be empty"
+    fi
+}
+
+cmd_reopen() {
+    local n it old_stand="done"
+    n="$(num "${1:-}" reopen)"; shift
+    parse_message_args reopen 0 "$@"
+    fetch_issue "$n"
+    it="$ISSUE_JSON"
+    is_pr "$it" && die "#$n is a pull request, not a task"
+    if [ "$(jq -r .state <<<"$it")" = open ]; then
+        echo "#$n unchanged (already open)"
+        return 0
+    fi
+    load_labels
+    if has_label "$it" dropped; then
+        old_stand="dropped"
+        del_label "$n" dropped
+    fi
+    has_label "$it" "in hand" && del_label "$n" "in hand"
+    drop_claimants "$n" "$it"
+    api PATCH "/issues/$n" '{"state":"open"}'
+    if [ "$MSG_HAS_TEXT" = 1 ]; then
+        (
+            umask 077
+            printf 'Reopened: %s -> queued: ' "$old_stand" > "$TMP/reopen-msg"
+            cat "$TMP/msg-text" >> "$TMP/reopen-msg"
+        )
+        comment_from_file "$n" "$TMP/reopen-msg"
+        rm -f "$TMP/reopen-msg" "$TMP/msg-text"
+    else
+        comment "$n" "Reopened: $old_stand -> queued"
+    fi
+    echo "#$n reopened: back in the queue"
+}
+
+# Claim flags: TO holds claimants, EXPLICIT_TO=1 if --to was given, ALSO=1 if --also.
+TO=() EXPLICIT_TO=0 ALSO=0
+claim_flags() {
+    local what="$1" name; shift
+    TO=()
+    EXPLICIT_TO=0
+    ALSO=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --to)
+                [ $# -ge 2 ] || die_code "$EXIT_USAGE" "$what: --to needs a claimant name"
+                name="$(sanitize_claimant_name "$2")"; TO+=("$name"); EXPLICIT_TO=1; shift 2 ;;
+            --to=*)
+                name="$(sanitize_claimant_name "${1#--to=}")"; TO+=("$name"); EXPLICIT_TO=1; shift ;;
+            --also) ALSO=1; shift ;;
+            *) die_code "$EXIT_USAGE" "$what: unknown argument $1" ;;
+        esac
+    done
+    [ "$ALSO" = 0 ] || [ "$EXPLICIT_TO" = 1 ] || die_code "$EXIT_USAGE" "$what: --also goes with --to"
+    if [ "$EXPLICIT_TO" = 0 ]; then
+        local def
+        def="$(default_agent_name)"
+        if [ -n "$def" ]; then
+            TO+=("$(sanitize_claimant_name "$def")")
+        fi
+    fi
+}
+
+# Deterministic tie-breaker for concurrent two-host claims on issue N.
+# Given the active claimant names on the issue and the issue's comments JSON,
+# returns the single winning claimant name: earliest `"Claimed by: ..."` comment
+# ID after the last reset comment ("Released", "Unblocked:", "Reopened:") wins;
+# active claimants without a claim comment are treated as id=0 (pre-existing);
+# equal IDs tie-break lexicographically.
+determine_claim_winner() {
+    local comments_json="$1" active_json="$2"
+    jq -rn --argjson comments "$comments_json" --argjson active "$active_json" '
+        ($comments | sort_by(.id | tonumber)) as $sorted
+        | (
+            [ range(0; $sorted | length) as $i
+              | select(($sorted[$i].body // "") | test("^(Released|Unblocked:|Reopened:)"))
+              | $i
+            ] | last // -1
+          ) as $reset_idx
+        | ($sorted[($reset_idx + 1):]) as $epoch
+        | [ $active[] as $who
+            | (
+                [ $epoch[]
+                  | select((.body // "") | startswith("Claimed by: "))
+                  | . as $cm
+                  | ((.body // "") | sub("^Claimed by: "; "") | split(", ") | map(gsub("^ +| +$"; ""))) as $names
+                  | select(($names | index($who)) != null)
+                  | ($cm.id | tonumber)
+                ] | min // 0
+              ) as $cid
+            | {name: $who, id: $cid}
+          ]
+        | sort_by(.id, .name)
+        | .[0].name // empty'
+}
+
+# Claim issue N. Returns 0 on success, 2 on concurrent two-host race loss
+# (caller handles retry on `next` or EXIT_CONFLICT on `claim`).
+RACE_WINNER=""
+claim_it() {
+    local n="$1" it name id keep other was_in_hand=0 cid
+    local added_ids=() to_joined=""
+    RACE_WINNER=""
+
+    fetch_open_task "$n"
+    it="$ISSUE_JSON"
+    has_label "$it" blocked && die "#$n is blocked: unblock it first"
+
+    if has_label "$it" "in hand"; then
+        was_in_hand=1
+        if [ "$EXPLICIT_TO" = 0 ]; then
+            local cur_who
+            cur_who="$(claimants_of "$it" | cut -f2 | paste -sd ', ' - || true)"
+            cur_who="$(clean_single_line "$cur_who")"
+            die_code "$EXIT_CONFLICT" "#$n is already in hand${cur_who:+ ($cur_who)} (use --to to reassign, or release first)"
+        fi
+        if [ "$ALSO" = 0 ]; then
+            while IFS=$'\t' read -r id name; do
+                [ -n "$id" ] || continue
+                valid_int_id "$id" || die_code "$EXIT_UNEXPECTED" "server returned invalid claimant label id '$id'"
+                keep=0
+                for other in "${TO[@]}"; do [ "$other" = "$name" ] && keep=1; done
+                [ "$keep" = 1 ] || api DELETE "/issues/$n/labels/$id"
+            done < <(claimants_of "$it")
+        fi
+    else
+        # Post deterministic tie-break claim comment before adding labels.
+        if [ "${#TO[@]}" -gt 0 ]; then
+            to_joined="$(printf '%s\n' "${TO[@]}" | paste -sd ',' - | sed 's/,/, /g')"
+            comment_returning_id "$n" "Claimed by: $to_joined"
+        fi
+        add_label "$n" "in hand"
+    fi
+
+    if [ "${#TO[@]}" -gt 0 ]; then
+        for name in "${TO[@]}"; do
+            ensure_claimant_id "$name"
+            cid="$RESOLVED_CLAIMANT_ID"
+            added_ids+=("$cid")
+        done
+        local post_ids_json
+        post_ids_json="$(printf '%s\n' "${added_ids[@]}" | jq -sc '{labels: map(tonumber)}')"
+        api POST "/issues/$n/labels" "$post_ids_json"
+    fi
+
+    # Re-read after claiming a previously queued issue to resolve two-host races
+    # deterministically without ever leaving `in hand` with zero claimants.
+    if [ "$was_in_hand" = 0 ] && [ "${#TO[@]}" -gt 0 ]; then
+        local fresh active_names=() others=()
+        fetch_issue "$n"
+        fresh="$ISSUE_JSON"
+        while IFS=$'\t' read -r id name; do
+            [ -n "$id" ] && [ -n "$name" ] || continue
+            valid_int_id "$id" || die_code "$EXIT_UNEXPECTED" "server returned invalid claimant label id '$id'"
+            active_names+=("$name")
+            keep=0
+            for other in "${TO[@]}"; do [ "$other" = "$name" ] && keep=1; done
+            if [ "$keep" = 0 ]; then
+                others+=("$name")
+            fi
+        done < <(claimants_of "$fresh")
+
+        if [ "${#others[@]}" -gt 0 ]; then
+            local comments_json active_json winner="" we_won=0
+            api_all "/issues/$n/comments"
+            comments_json="$API_ALL_JSON"
+            active_json="$(printf '%s\n' "${active_names[@]}" | jq -Rsc 'split("\n")[:-1]')"
+            winner="$(determine_claim_winner "$comments_json" "$active_json")"
+            for other in "${TO[@]}"; do
+                [ "$other" = "$winner" ] && we_won=1
+            done
+            if [ "$we_won" = 0 ]; then
+                # Back off: remove ONLY our own claimant label(s), leaving `in hand` and winner intact.
+                for id in "${added_ids[@]}"; do
+                    api DELETE "/issues/$n/labels/$id" || true
+                done
+                RACE_WINNER="$(clean_single_line "${winner:-${others[0]}}")"
+                return 2
+            fi
+        fi
+    fi
+
+    return 0
+}
+
+cmd_claim() {
+    local n rc=0
+    n="$(num "${1:-}" claim)"; shift
+    claim_flags claim "$@"
+    acquire_claim_lock
+    load_labels
+    claim_it "$n" || rc=$?
+    release_claim_lock
+    if [ "$rc" -eq 2 ]; then
+        die_code "$EXIT_CONFLICT" "#$n was claimed concurrently by $RACE_WINNER; backed off"
+    fi
+    cmd_show "$n"
+}
+
+cmd_next() {
+    claim_flags next "$@"
+    [ "$ALSO" = 0 ] || die_code "$EXIT_USAGE" "next: --also is for a task already in hand (claim N)"
+    acquire_claim_lock
+    load_labels
+    local attempts=0 max_attempts=5 n rc=0 tried_json="[]" raw_open
+    while [ "$attempts" -lt "$max_attempts" ]; do
+        attempts=$((attempts + 1))
+        api_all "/issues?state=open&type=issues"
+        raw_open="$API_ALL_JSON"
+        n="$(jq -r --arg cdesc "$CLAIMANT_DESC" --argjson tried "$tried_json" "$JQ_DEFS"'
+            [.[] | select(.pull_request == null) | select(stand == "queued")
+                 | select(.number as $num | ($tried | index($num)) == null)]
+            | order | .[0].number // empty' <<<"$raw_open")"
+        if [ -z "$n" ]; then
+            release_claim_lock
+            echo "nothing queued: the backlog is clear, or all that is left is in hand, blocked or an idea"
+            return 0
+        fi
+        rc=0
+        claim_it "$n" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            release_claim_lock
+            cmd_show "$n"
+            return 0
+        fi
+        printf '%s: #%s claimed concurrently by %s; backing off and trying next\n' "$PROG" "$n" "$RACE_WINNER" >&2
+        tried_json="$(jq -nc --argjson prev "$tried_json" --argjson num "$n" '$prev + [$num]')"
+    done
+    release_claim_lock
+    die_code "$EXIT_CONFLICT" "lost $max_attempts concurrent claims in a row; retry shortly"
+}
+
+cmd_note() {
+    local n
+    n="$(num "${1:-}" note)"; shift
+    parse_message_args note 1 "$@"
+    fetch_issue "$n"
+    is_pr "$ISSUE_JSON" && die "#$n is a pull request, not a task"
+    comment_from_file "$n" "$TMP/msg-text"
+    rm -f "$TMP/msg-text"
+    echo "#$n noted"
+}
+
+cmd_block() {
+    local n it preview
+    n="$(num "${1:-}" block)"; shift
+    parse_message_args block 1 "$@"
+    load_labels
+    fetch_open_task "$n"
+    it="$ISSUE_JSON"
+    (
+        umask 077
+        printf 'Blocked, waiting on the user: ' > "$TMP/block-msg"
+        cat "$TMP/msg-text" >> "$TMP/block-msg"
+    )
+    comment_from_file "$n" "$TMP/block-msg"
+    preview="$(head -n 1 "$TMP/msg-text")"
+    preview="$(clean_single_line "$preview")"
+    rm -f "$TMP/block-msg" "$TMP/msg-text"
+    has_label "$it" blocked || add_label "$n" blocked
+    has_label "$it" "in hand" && del_label "$n" "in hand"
+    drop_claimants "$n" "$it"
+    printf '#%s blocked: %s\n' "$n" "$preview"
+}
+
+cmd_unblock() {
+    local n it
+    n="$(num "${1:-}" unblock)"; shift
+    parse_message_args unblock 0 "$@"
+    load_labels
+    fetch_open_task "$n"
+    it="$ISSUE_JSON"
+    has_label "$it" blocked || die "#$n is not blocked"
+    if [ "$MSG_HAS_TEXT" = 1 ]; then
+        (
+            umask 077
+            printf 'Unblocked: ' > "$TMP/unblock-msg"
+            cat "$TMP/msg-text" >> "$TMP/unblock-msg"
+        )
+        comment_from_file "$n" "$TMP/unblock-msg"
+        rm -f "$TMP/unblock-msg" "$TMP/msg-text"
+    fi
+    del_label "$n" blocked
+    echo "#$n unblocked: back in the queue"
+}
+
+cmd_release() {
+    local n it fresh remaining=""
+    n="$(num "${1:-}" release)"
+    load_labels
+    fetch_open_task "$n"
+    it="$ISSUE_JSON"
+    has_label "$it" "in hand" || die "#$n is not in hand"
+    drop_claimants "$n" "$it"
+    # Remove `in hand` only if no claimant remains on the issue.
+    fetch_issue "$n"
+    fresh="$ISSUE_JSON"
+    remaining="$(claimants_of "$fresh" || true)"
+    if [ -z "$remaining" ]; then
+        del_label "$n" "in hand"
+        comment "$n" "Released"
+        echo "#$n released: back in the queue"
+    else
+        echo "#$n released (still held by another claimant)"
+    fi
+}
+
+finish() {
+    local how="$1" n it l
+    n="$(num "${2:-}" "$how")"; shift 2
+    parse_message_args "$how" 0 "$@"
+    load_labels
+    fetch_open_task "$n"
+    it="$ISSUE_JSON"
+    if [ "$MSG_HAS_TEXT" = 1 ]; then
+        comment_from_file "$n" "$TMP/msg-text"
+        rm -f "$TMP/msg-text"
+    fi
+    for l in "in hand" blocked; do has_label "$it" "$l" && del_label "$n" "$l"; done
+    drop_claimants "$n" "$it"
+    [ "$how" = drop ] && add_label "$n" dropped
+    close_issue "$n"
+    if [ "$how" = drop ]; then echo "#$n dropped"; else echo "#$n done"; fi
+}
+
+case "$cmd" in
+    list|ls) cmd_list "$@" ;;
+    show)    cmd_show "$@" ;;
+    add)     cmd_add "$@" ;;
+    edit)    cmd_edit "$@" ;;
+    prio)    cmd_prio "$@" ;;
+    label)   cmd_label "$@" ;;
+    next)    cmd_next "$@" ;;
+    claim)   cmd_claim "$@" ;;
+    note)    cmd_note "$@" ;;
+    block)   cmd_block "$@" ;;
+    unblock) cmd_unblock "$@" ;;
+    release) cmd_release "$@" ;;
+    done)    finish "done" "$@" ;;
+    drop)    finish drop "$@" ;;
+    reopen)  cmd_reopen "$@" ;;
+    *)       die_code "$EXIT_USAGE" "unknown command '$cmd' (try --help)" ;;
 esac

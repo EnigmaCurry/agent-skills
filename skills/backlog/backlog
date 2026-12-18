@@ -73,9 +73,10 @@ Task commands (require backlog enabled for this project):
           [--search TEXT] [--blocked] [--in-hand] [--ideas]
                                  open tasks, P1 first (--all: closed too)
   show N [--json]                full task: metadata, body, and comments
-  add [--] "SUBJECT" [-n NOTE | --note-file PATH] [-p P1|P2|P3] [-t LABEL,...]
+  add [-p P1|P2|P3] [-t LABEL,...] [-n NOTE | --note-file PATH] [--] "SUBJECT"
                                  create a task (P2 default; -n - reads stdin;
-                                 use -- before a subject starting with '-')
+                                 options come before --; one quoted subject,
+                                 e.g. add -p P3 -n "body" -- "- subject")
   edit N [-p P1|P2|P3] [-s SUBJECT]
          [-n NOTE | --note-file PATH | --append TEXT | --append-file PATH]
                                  edit task and record a change comment
@@ -90,18 +91,18 @@ Task commands (require backlog enabled for this project):
                                  mark task N in hand (defaults claimant to
                                  $BACKLOG_AGENT; on already in-hand tasks,
                                  --to updates claimants, --also adds)
-  note N [--] TEXT | - | --file PATH
-                                 add a comment (use -- before leading '-')
-  block N [--] QUESTION | - | --file PATH
+  note N [--file PATH | - | [--] TEXT]
+                                 add a comment (options before --; one text arg)
+  block N [--file PATH | - | [--] QUESTION]
                                  mark blocked waiting on user (clears in hand)
-  unblock N [--] [ANSWER | - | --file PATH]
+  unblock N [--file PATH | - | [--] ANSWER]
                                  return a blocked task to the queue
   release N                      clear claimants (and in hand if none remain)
-  done N [--] [TEXT | - | --file PATH]
+  done N [--file PATH | - | [--] TEXT]
                                  close task with optional closing comment
-  drop N [--] [TEXT | - | --file PATH]
+  drop N [--file PATH | - | [--] TEXT]
                                  label dropped and close task
-  reopen N [--] [TEXT | - | --file PATH]
+  reopen N [--file PATH | - | [--] TEXT]
                                  reopen closed task back into the queue
 
 Project commands:
@@ -121,7 +122,8 @@ Configuration precedence:
   1. Environment: BACKLOG_FORGEJO_URL, BACKLOG_FORGEJO_REPO,
                   BACKLOG_FORGEJO_TOKEN_FILE, BACKLOG_FORGEJO_OWNER,
                   BACKLOG_MARKER_FILE (relative to git root, or absolute),
-                  BACKLOG_AGENT, BACKLOG_ALLOW_HTTP=1
+                  BACKLOG_AGENT, BACKLOG_ALLOW_HTTP=1,
+                  BACKLOG_PROXY (ambient proxies are ignored unless set)
   2. Project marker: .forgejo-backlog at git root (one line OWNER/NAME)
   3. User config: ${XDG_CONFIG_HOME:-~/.config}/forgejo/url (e.g.
                   https://forgejo.example/alice) and backlog-token
@@ -196,6 +198,7 @@ resolve_token_file
 
 CONNECT_TIMEOUT="${BACKLOG_CONNECT_TIMEOUT:-5}"
 MAX_TIME="${BACKLOG_MAX_TIME:-30}"
+GIT_TIMEOUT="${BACKLOG_GIT_TIMEOUT:-60}"
 CLAIMANT_COLOR="1d76db"
 CLAIMANT_DESC="${BACKLOG_CLAIMANT_DESC:-claimant}"
 CLAIMANT_JSON_KEY="${BACKLOG_CLAIMANT_JSON_KEY:-}"
@@ -250,22 +253,150 @@ valid_owner_repo() {
     valid_owner "$o" && valid_repo_name "$n"
 }
 
-is_private_or_loopback_host() {
-    local LC_ALL=C h="${1,,}"
-    h="${h#[}"; h="${h%]}"
-    case "$h" in
-        localhost|::1|127.*) return 0 ;;
-        10.*|192.168.*) return 0 ;;
-        172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 0 ;;
-        fc*|fd*|fe80:*) return 0 ;;
+# BEGIN SHARED HOST CLASSIFIER
+# Strictly classify a URL host or --bind address without globs on arbitrary text.
+# Usage: classify_host RAW_HOST [url|bind]
+# Outputs one of: invalid | wildcard | loopback-ip | private-ip | public-ip | localhost | public
+classify_host() {
+    local LC_ALL=C raw="${1:-}" mode="${2:-url}"
+    [ -n "$raw" ] || { printf 'invalid'; return 0; }
+    # Reject whitespace, control chars, userinfo, paths, query, fragment, percent-encoding.
+    if [[ "$raw" =~ [[:space:][:cntrl:]/@?#%] ]]; then
+        printf 'invalid'
+        return 0
+    fi
+
+    local is_bracketed=0 inner=""
+    case "$raw" in
+        '['*|*']')
+            if [[ "$raw" =~ ^\[([^][]+)\]$ ]]; then
+                is_bracketed=1
+                inner="${BASH_REMATCH[1]}"
+                # Bracketed host MUST be an IPv6 literal (contains ':').
+                [[ "$inner" == *:* ]] || { printf 'invalid'; return 0; }
+            else
+                printf 'invalid'
+                return 0
+            fi ;;
+        *:*)
+            if [ "$mode" = "url" ]; then
+                printf 'invalid'
+                return 0
+            fi
+            inner="$raw" ;;
     esac
-    return 1
+
+    # IPv6 literal path (bracketed in URLs; bare or bracketed in --bind).
+    if [ "$is_bracketed" = 1 ] || [ -n "$inner" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$inner" <<'PY'
+import ipaddress, sys
+s = sys.argv[1]
+try:
+    ip = ipaddress.IPv6Address(s)
+except ValueError:
+    print("invalid", end="")
+    sys.exit(0)
+if ip.is_unspecified:
+    print("wildcard", end="")
+elif ip == ipaddress.IPv6Address("::1"):
+    print("loopback-ip", end="")
+elif ip in ipaddress.IPv6Network("fc00::/7") or ip in ipaddress.IPv6Network("fe80::/10"):
+    print("private-ip", end="")
+else:
+    print("public-ip", end="")
+PY
+            return 0
+        fi
+        # Fallback when python3 is absent: strict hex/colon check; only unspecified
+        # is wildcard, any other valid IPv6 literal is treated conservatively as public-ip.
+        if [[ "$inner" =~ ^[0-9a-fA-F:]+$ ]]; then
+            if [[ "$inner" =~ ^[0:]+$ ]]; then
+                printf 'wildcard'
+            else
+                printf 'public-ip'
+            fi
+        else
+            printf 'invalid'
+        fi
+        return 0
+    fi
+
+    # Reject trailing dot on an IP literal (canonical or non-canonical numeric/hex).
+    local check="$raw"
+    if [[ "$raw" == *. ]]; then
+        local nodot="${raw%.}"
+        if [[ "$nodot" =~ ^([0-9]+|0[xX][0-9a-fA-F]+)(\.([0-9]+|0[xX][0-9a-fA-F]+))*$ ]]; then
+            printf 'invalid'
+            return 0
+        fi
+    fi
+
+    # Reject non-canonical numeric IPv4 forms (decimal int, hex, octal, short forms).
+    if [[ "$check" =~ ^([0-9]+|0[xX][0-9a-fA-F]+)(\.([0-9]+|0[xX][0-9a-fA-F]+))*$ ]]; then
+        local IFS='.'
+        local -a parts=()
+        read -r -a parts <<<"$check"
+        [ "${#parts[@]}" -eq 4 ] || { printf 'invalid'; return 0; }
+        local p
+        for p in "${parts[@]}"; do
+            [[ "$p" =~ ^(0|[1-9][0-9]{0,2})$ ]] || { printf 'invalid'; return 0; }
+            [ "$p" -le 255 ] || { printf 'invalid'; return 0; }
+        done
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$check" <<'PY'
+import ipaddress, sys
+ip = ipaddress.IPv4Address(sys.argv[1])
+if ip.is_unspecified:
+    print("wildcard", end="")
+elif ip in ipaddress.IPv4Network("127.0.0.0/8"):
+    print("loopback-ip", end="")
+elif (
+    ip in ipaddress.IPv4Network("10.0.0.0/8")
+    or ip in ipaddress.IPv4Network("172.16.0.0/12")
+    or ip in ipaddress.IPv4Network("192.168.0.0/16")
+    or ip in ipaddress.IPv4Network("169.254.0.0/16")
+):
+    print("private-ip", end="")
+else:
+    print("public-ip", end="")
+PY
+            return 0
+        fi
+        local a="${parts[0]}" b="${parts[1]}" c="${parts[2]}" d="${parts[3]}"
+        if [ "$a" -eq 0 ] && [ "$b" -eq 0 ] && [ "$c" -eq 0 ] && [ "$d" -eq 0 ]; then
+            printf 'wildcard'
+        elif [ "$a" -eq 127 ]; then
+            printf 'loopback-ip'
+        elif [ "$a" -eq 10 ] || { [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ]; } \
+            || { [ "$a" -eq 192 ] && [ "$b" -eq 168 ]; } \
+            || { [ "$a" -eq 169 ] && [ "$b" -eq 254 ]; }; then
+            printf 'private-ip'
+        else
+            printf 'public-ip'
+        fi
+        return 0
+    fi
+
+    # Exact hostname `localhost` (case-insensitive; NOT `localhost.`).
+    if [ "${raw,,}" = "localhost" ]; then
+        printf 'localhost'
+        return 0
+    fi
+
+    # Every other valid hostname (regardless of prefix like 10.evil.example or fda.gov) is public.
+    if [[ "$raw" =~ ^[A-Za-z0-9.-]+$ ]] && [[ "$raw" != -* && "$raw" != .* && "$raw" != *..* ]]; then
+        printf 'public'
+    else
+        printf 'invalid'
+    fi
 }
+# END SHARED HOST CLASSIFIER
 
 HTTP_WARNED=0
 validate_base_url() {
     local emit_policy="${1:-1}"
-    local LC_ALL=C u="$BASE" scheme rest authority host_only after_bracket port_part
+    local LC_ALL=C u="$BASE" scheme rest authority host_only after_bracket port_part hclass=""
     [ -n "$u" ] || die_code "$EXIT_UNREACHABLE" "Forgejo URL not configured (set BACKLOG_FORGEJO_URL or run forgejo-setup)"
     if [[ "$u" =~ [[:space:][:cntrl:]] ]]; then
         die_code "$EXIT_USAGE" "Forgejo URL must not contain whitespace or control characters"
@@ -297,18 +428,30 @@ validate_base_url() {
         fi
     fi
     [ -n "$host_only" ] && [ "$host_only" != "[]" ] || die_code "$EXIT_USAGE" "Forgejo URL is missing a host"
+    hclass="$(classify_host "$host_only" url)"
+    case "$hclass" in
+        invalid)  die_code "$EXIT_USAGE" "Forgejo URL has an invalid host" ;;
+        wildcard) die_code "$EXIT_USAGE" "Forgejo URL cannot use an unspecified wildcard address" ;;
+    esac
+
+    if [ -n "${BACKLOG_PROXY:-}" ]; then
+        if [[ "$BACKLOG_PROXY" =~ [[:space:][:cntrl:]] ]]; then
+            die_code "$EXIT_USAGE" "BACKLOG_PROXY must not contain whitespace or control characters"
+        fi
+    fi
 
     if [ "$emit_policy" = 1 ] && [ "$scheme" = http ]; then
-        if is_private_or_loopback_host "$host_only"; then
-            if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ] && [ "$HTTP_WARNED" = 0 ]; then
-                printf '%s: warning: using plaintext http:// to %s (set BACKLOG_ALLOW_HTTP=1 to silence)\n' "$PROG" "$authority" >&2
-                HTTP_WARNED=1
-            fi
-        else
-            if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ]; then
-                die_code "$EXIT_USAGE" "refusing plaintext http:// to non-private host $authority (use https:// or set BACKLOG_ALLOW_HTTP=1)"
-            fi
-        fi
+        case "$hclass" in
+            loopback-ip|private-ip|localhost)
+                if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ] && [ "$HTTP_WARNED" = 0 ]; then
+                    printf '%s: warning: using plaintext http:// to %s (set BACKLOG_ALLOW_HTTP=1 to silence)\n' "$PROG" "$authority" >&2
+                    HTTP_WARNED=1
+                fi ;;
+            *)
+                if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ]; then
+                    die_code "$EXIT_USAGE" "refusing plaintext http:// to non-private host $authority (use https:// or set BACKLOG_ALLOW_HTTP=1)"
+                fi ;;
+        esac
     fi
 }
 
@@ -574,6 +717,7 @@ cleanup_tmp() {
 ensure_tmp() {
     if [ -z "$TMP" ]; then
         TMP="$(umask 077; mktemp -d)"
+        mkdir -m 700 "$TMP/curl-home" "$TMP/git-home"
         install_cleanup_traps
     fi
 }
@@ -718,6 +862,11 @@ api_raw() {
         -H "@$TMP/auth"
         -H 'Accept: application/json'
     )
+    if [ -n "${BACKLOG_PROXY:-}" ]; then
+        args+=(--proxy "$BACKLOG_PROXY")
+    else
+        args+=(--noproxy '*')
+    fi
     API_RAW_CODE=""
     old_umask="$(umask)"
     umask 077
@@ -731,7 +880,8 @@ api_raw() {
         esac
     fi
     rm -f "$TMP/out" "$TMP/code"
-    curl "${args[@]}" -- "$BASE/api/v1$path" > "$TMP/code" 2>/dev/null &
+    env -i PATH="$PATH" HOME="$TMP/curl-home" TMPDIR="$TMP" LC_ALL=C LANG=C \
+        curl "${args[@]}" -- "$BASE/api/v1$path" > "$TMP/code" 2>/dev/null &
     CUR_CHILD_PID=$!
     wait "$CUR_CHILD_PID" || rc=$?
     CUR_CHILD_PID=""
@@ -886,19 +1036,21 @@ ensure_claimant_id() {
 
 sanitize_claimant_name() {
     local name
-    name="$(tr -s '[:space:]' ' ' <<<"$1" | sed 's/^ //; s/ $//')"
+    name="$(clean_single_line "$1" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
     [ -n "$name" ] || die_code "$EXIT_USAGE" "--to needs a non-empty claimant name"
     [ -z "${COLOR[$name]:-}" ] || die_code "$EXIT_USAGE" "--to '$name' conflicts with a reserved backlog label"
     printf '%s' "$name"
 }
 
-# Read text safely from argument, '-' (stdin), or --file PATH into a 0600 file.
+# Read text safely from argument, literal string, '-' (stdin), or --file PATH into a 0600 file.
 read_text_into_file() {
     local dst="$1" mode="$2" val="${3-}" old_umask
     ensure_tmp
     old_umask="$(umask)"
     umask 077
     case "$mode" in
+        literal)
+            printf '%s' "$val" > "$dst" ;;
         arg)
             if [ "$val" = "-" ]; then
                 cat > "$dst"
@@ -957,18 +1109,44 @@ create_forgejo_repo() {
     valid_repo_name "$name" || die_code "$EXIT_USAGE" "\"$name\" is not a valid Forgejo repository name"
 
     # Prefer git push-to-create (needs only write:repository, not write:user),
-    # strictly isolating git config, disallowing redirects, and restricting
-    # protocols to http/https; fall back to POST /user/repos if unavailable.
-    local created=0
+    # running git in a scrubbed allow-list environment (env -i) with throwaway
+    # HOME, no redirects, http/https only, bounded timeout, and interruptible wait.
+    local created=0 push_rc=0 git_proxy_opt=""
+    if [ -n "${BACKLOG_PROXY:-}" ]; then
+        git_proxy_opt="http.proxy=$BACKLOG_PROXY"
+    else
+        git_proxy_opt="http.proxy="
+    fi
     if command -v git >/dev/null 2>&1; then
         rm -rf "$repo_dir"
-        mkdir -p "$repo_dir"
-        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        mkdir -m 700 "$repo_dir"
+        env -i PATH="$PATH" HOME="$TMP/git-home" TMPDIR="$TMP" LC_ALL=C LANG=C \
+            GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
             git -C "$repo_dir" init -q -b main
-        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        env -i PATH="$PATH" HOME="$TMP/git-home" TMPDIR="$TMP" LC_ALL=C LANG=C \
+            GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
             git -C "$repo_dir" -c user.name="backlog" -c user.email="backlog@localhost.invalid" \
             commit --allow-empty -q -m "Initialize backlog"
-        if GIT_CONFIG_GLOBAL=/dev/null \
+        local -a git_cmd=(
+            git -C "$repo_dir"
+                -c credential.helper=
+                -c http.followRedirects=false
+                -c "$git_proxy_opt"
+                -c protocol.allow=never
+                -c protocol.http.allow=always
+                -c protocol.https.allow=always
+                push -q "$BASE/$owner/$name.git" HEAD:refs/heads/main
+        )
+        if command -v timeout >/dev/null 2>&1; then
+            git_cmd=(timeout -k 2 "$GIT_TIMEOUT" "${git_cmd[@]}")
+        fi
+        env -i \
+            PATH="$PATH" \
+            HOME="$TMP/git-home" \
+            TMPDIR="$TMP" \
+            LC_ALL=C \
+            LANG=C \
+            GIT_CONFIG_GLOBAL=/dev/null \
             GIT_CONFIG_SYSTEM=/dev/null \
             GIT_CONFIG_NOSYSTEM=1 \
             GIT_ALLOW_PROTOCOL=http:https \
@@ -976,13 +1154,11 @@ create_forgejo_repo() {
             GIT_ASKPASS="$TMP/askpass" \
             BACKLOG_GIT_USER="$owner" \
             BACKLOG_GIT_TOKEN_FILE="$TMP/tok-nl" \
-            git -C "$repo_dir" \
-                -c credential.helper= \
-                -c http.followRedirects=false \
-                -c protocol.allow=never \
-                -c protocol.http.allow=always \
-                -c protocol.https.allow=always \
-                push -q "$BASE/$owner/$name.git" HEAD:refs/heads/main >/dev/null 2>&1; then
+            "${git_cmd[@]}" >/dev/null 2>&1 &
+        CUR_CHILD_PID=$!
+        wait "$CUR_CHILD_PID" || push_rc=$?
+        CUR_CHILD_PID=""
+        if [ "$push_rc" -eq 0 ]; then
             created=1
         fi
         rm -rf "$repo_dir"
@@ -1360,8 +1536,10 @@ comment_from_file() {
     rm -f "$TMP/comment-req.json"
 }
 
+LAST_COMMENT_ID=""
 comment_returning_id() {
     local n="$1" text="$2" old_umask cid
+    LAST_COMMENT_ID=""
     old_umask="$(umask)"
     umask 077
     printf '%s' "$text" > "$TMP/comment-text"
@@ -1372,6 +1550,7 @@ comment_returning_id() {
     rm -f "$TMP/comment-req.json"
     cid="$(jq -r '.id // empty' "$TMP/out")"
     valid_int_id "$cid" || die_code "$EXIT_UNEXPECTED" "server returned invalid comment id '$cid'"
+    LAST_COMMENT_ID="$cid"
 }
 
 comment() {
@@ -1616,10 +1795,13 @@ cmd_show() {
 }
 
 cmd_add() {
-    local subject="" note_mode="" note_val="" prio="P2" tags="" old_umask end_opts=0
+    local subject="" has_subject=0 note_mode="" note_val="" prio="P2" tags="" old_umask end_opts=0
     while [ $# -gt 0 ]; do
         if [ "$end_opts" = 1 ]; then
-            subject="${subject:+$subject }$1"; shift
+            if [ "$has_subject" = 1 ]; then
+                die_code "$EXIT_USAGE" "add: unexpected extra argument '$1' (options must come before --; quote multi-word subjects as one argument)"
+            fi
+            subject="$1"; has_subject=1; shift
             continue
         fi
         case "$1" in
@@ -1648,11 +1830,15 @@ cmd_add() {
                 tags="$2"; shift 2 ;;
             --tags=*)
                 tags="${1#--tags=}"; shift ;;
-            -*) die_code "$EXIT_USAGE" "add: unknown flag $1 (use -- before a subject starting with '-')" ;;
-            *) subject="${subject:+$subject }$1"; shift ;;
+            -*) die_code "$EXIT_USAGE" "add: unknown flag $1 (options come before --; use -- before a subject starting with '-')" ;;
+            *)
+                if [ "$has_subject" = 1 ]; then
+                    die_code "$EXIT_USAGE" "add: unexpected extra argument '$1' (quote multi-word subjects as one argument)"
+                fi
+                subject="$1"; has_subject=1; shift ;;
         esac
     done
-    [ -n "$subject" ] || die_code "$EXIT_USAGE" "add: need a subject"
+    [ "$has_subject" = 1 ] && [ -n "$subject" ] || die_code "$EXIT_USAGE" "add: need a subject"
     case "$prio" in P1|P2|P3) ;; *) die_code "$EXIT_USAGE" "add: priority must be P1, P2 or P3" ;; esac
     load_labels
 
@@ -1955,6 +2141,7 @@ cmd_label() {
 }
 
 # Read optional/required message text supporting: TEXT, -- TEXT, -, or --file PATH.
+# Options come before --; accepts at most one positional text argument.
 # Sets MSG_HAS_TEXT=0|1 and writes text to $TMP/msg-text when MSG_HAS_TEXT=1.
 MSG_HAS_TEXT=0
 parse_message_args() {
@@ -1971,24 +2158,31 @@ parse_message_args() {
                 [ "$required" = 0 ] || die_code "$EXIT_USAGE" "$what: need text after --"
                 return 0
             fi
-            read_text_into_file "$TMP/msg-text" arg "$*"
+            if [ $# -gt 1 ]; then
+                die_code "$EXIT_USAGE" "$what: unexpected extra argument '$2' (options must come before --; quote multi-word text as one argument)"
+            fi
+            read_text_into_file "$TMP/msg-text" literal "$1"
             MSG_HAS_TEXT=1 ;;
         --file)
-            [ $# -eq 2 ] || die_code "$EXIT_USAGE" "$what: --file needs one path"
+            [ $# -ge 2 ] || die_code "$EXIT_USAGE" "$what: --file needs one path"
+            [ $# -eq 2 ] || die_code "$EXIT_USAGE" "$what: unexpected extra argument '$3'"
             read_text_into_file "$TMP/msg-text" file "$2"
             MSG_HAS_TEXT=1 ;;
         --file=*)
-            [ $# -eq 1 ] || die_code "$EXIT_USAGE" "$what: unexpected extra argument after $1"
+            [ $# -eq 1 ] || die_code "$EXIT_USAGE" "$what: unexpected extra argument '$2'"
             read_text_into_file "$TMP/msg-text" file "${1#--file=}"
             MSG_HAS_TEXT=1 ;;
         -)
-            [ $# -eq 1 ] || die_code "$EXIT_USAGE" "$what: unexpected extra argument after '-'"
+            [ $# -eq 1 ] || die_code "$EXIT_USAGE" "$what: unexpected extra argument '$2'"
             read_text_into_file "$TMP/msg-text" arg "-"
             MSG_HAS_TEXT=1 ;;
         -*)
-            die_code "$EXIT_USAGE" "$what: unknown flag $1 (use -- before text starting with '-')" ;;
+            die_code "$EXIT_USAGE" "$what: unknown flag $1 (options come before --; use -- before text starting with '-')" ;;
         *)
-            read_text_into_file "$TMP/msg-text" arg "$*"
+            if [ $# -gt 1 ]; then
+                die_code "$EXIT_USAGE" "$what: unexpected extra argument '$2' (quote multi-word text as one argument, or use - / --file)"
+            fi
+            read_text_into_file "$TMP/msg-text" literal "$1"
             MSG_HAS_TEXT=1 ;;
     esac
     if [ "$required" = 1 ] && [ ! -s "$TMP/msg-text" ]; then
@@ -2057,45 +2251,58 @@ claim_flags() {
     fi
 }
 
-# Deterministic tie-breaker for concurrent two-host claims on issue N.
-# Given the active claimant names on the issue and the issue's comments JSON,
-# returns the single winning claimant name: earliest `"Claimed by: ..."` comment
-# ID after the last reset comment ("Released", "Unblocked:", "Reopened:") wins;
-# active claimants without a claim comment are treated as id=0 (pre-existing);
-# equal IDs tie-break lexicographically.
+# Deterministic comment-only tie-breaker for concurrent multi-host claims.
+# Among claim comments strictly after the latest epoch-ending marker comment
+# (Released / Blocked / Unblocked / Done / Dropped / Reopened), the comment
+# with the lowest numeric server-assigned .id wins — independent of label
+# attachment timing. Claimants are stored one per line after "Claimed by:\n"
+# (never split on ", "), with backward compatibility for single-line "Claimed by: <name>".
+# Outputs: <winner_comment_id>\t<winner_display_names>
 determine_claim_winner() {
-    local comments_json="$1" active_json="$2"
-    jq -rn --argjson comments "$comments_json" --argjson active "$active_json" '
+    local comments_json="$1"
+    jq -rn --argjson comments "$comments_json" '
         ($comments | sort_by(.id | tonumber)) as $sorted
         | (
             [ range(0; $sorted | length) as $i
-              | select(($sorted[$i].body // "") | test("^(Released|Unblocked:|Reopened:)"))
+              | select(($sorted[$i].body // "") | test("^(Released($| )|Blocked, waiting on the user: |Unblocked($|: )|Done($|: )|Dropped($|: )|Reopened: )"))
               | $i
             ] | last // -1
           ) as $reset_idx
         | ($sorted[($reset_idx + 1):]) as $epoch
-        | [ $active[] as $who
+        | [ $epoch[]
+            | select((.body // "") | test("^Claimed by:(\r?\n| )"))
+            | . as $cm
             | (
-                [ $epoch[]
-                  | select((.body // "") | startswith("Claimed by: "))
-                  | . as $cm
-                  | ((.body // "") | sub("^Claimed by: "; "") | split(", ") | map(gsub("^ +| +$"; ""))) as $names
-                  | select(($names | index($who)) != null)
-                  | ($cm.id | tonumber)
-                ] | min // 0
-              ) as $cid
-            | {name: $who, id: $cid}
+                if ((.body // "") | test("^Claimed by:\r?\n")) then
+                    ((.body // "") | sub("^Claimed by:\r?\n"; "") | split("\n") | map(gsub("\r$"; "") | gsub("^ +| +$"; "")) | map(select(length > 0)))
+                else
+                    [ ((.body // "") | sub("^Claimed by: "; "") | gsub("\r$"; "") | gsub("^ +| +$"; "")) ]
+                    | map(select(length > 0))
+                end
+              ) as $names
+            | select(($names | length) > 0)
+            | {id: ($cm.id | tonumber), display: ($names | join("; "))}
           ]
-        | sort_by(.id, .name)
-        | .[0].name // empty'
+        | sort_by(.id)
+        | if length > 0 then "\(.[0].id)\t\(.[0].display)" else empty end'
 }
 
-# Claim issue N. Returns 0 on success, 2 on concurrent two-host race loss
+# Claim issue N. Returns 0 on success, 2 on concurrent multi-host race loss
 # (caller handles retry on `next` or EXIT_CONFLICT on `claim`).
+#
+# Safe API order on a queued issue:
+#   1. Ensure all needed label IDs (`in hand` + claimant labels) exist in repo.
+#   2. Post the claim comment (`Claimed by:\n<claimant>...`) to obtain our
+#      authoritative server-ordered comment ID.
+#   3. Attach `in hand` and all claimant labels in ONE single POST /issues/N/labels
+#      call (zero window where `in hand` is attached with zero claimants).
+#   4. After a short settle pause, re-read comments and compute the single winner
+#      by lowest comment ID in the current epoch; losers remove ONLY their own
+#      claimant label(s), leaving `in hand` and the winner intact.
 RACE_WINNER=""
 claim_it() {
-    local n="$1" it name id keep other was_in_hand=0 cid
-    local added_ids=() to_joined=""
+    local n="$1" it name id keep other cid my_cid="" in_hand_id=""
+    local added_claimant_ids=() post_ids=() claim_body=""
     RACE_WINNER=""
 
     fetch_open_task "$n"
@@ -2103,10 +2310,9 @@ claim_it() {
     has_label "$it" blocked && die "#$n is blocked: unblock it first"
 
     if has_label "$it" "in hand"; then
-        was_in_hand=1
         if [ "$EXPLICIT_TO" = 0 ]; then
             local cur_who
-            cur_who="$(claimants_of "$it" | cut -f2 | paste -sd ', ' - || true)"
+            cur_who="$(claimants_of "$it" | cut -f2 | awk 'NR>1{printf "; "} {printf "%s", $0}' || true)"
             cur_who="$(clean_single_line "$cur_who")"
             die_code "$EXIT_CONFLICT" "#$n is already in hand${cur_who:+ ($cur_who)} (use --to to reassign, or release first)"
         fi
@@ -2119,58 +2325,56 @@ claim_it() {
                 [ "$keep" = 1 ] || api DELETE "/issues/$n/labels/$id"
             done < <(claimants_of "$it")
         fi
-    else
-        # Post deterministic tie-break claim comment before adding labels.
         if [ "${#TO[@]}" -gt 0 ]; then
-            to_joined="$(printf '%s\n' "${TO[@]}" | paste -sd ',' - | sed 's/,/, /g')"
-            comment_returning_id "$n" "Claimed by: $to_joined"
+            for name in "${TO[@]}"; do
+                ensure_claimant_id "$name"
+                added_claimant_ids+=("$RESOLVED_CLAIMANT_ID")
+            done
+            local post_ids_json
+            post_ids_json="$(printf '%s\n' "${added_claimant_ids[@]}" | jq -sc '{labels: map(tonumber)}')"
+            api POST "/issues/$n/labels" "$post_ids_json"
         fi
-        add_label "$n" "in hand"
+        return 0
     fi
 
+    # Pre-resolve `in hand` and claimant label IDs before posting claim comment.
+    ensure_label_id "in hand"
+    in_hand_id="$RESOLVED_LABEL_ID"
+    post_ids=("$in_hand_id")
     if [ "${#TO[@]}" -gt 0 ]; then
         for name in "${TO[@]}"; do
             ensure_claimant_id "$name"
             cid="$RESOLVED_CLAIMANT_ID"
-            added_ids+=("$cid")
+            added_claimant_ids+=("$cid")
+            post_ids+=("$cid")
         done
-        local post_ids_json
-        post_ids_json="$(printf '%s\n' "${added_ids[@]}" | jq -sc '{labels: map(tonumber)}')"
-        api POST "/issues/$n/labels" "$post_ids_json"
+        claim_body="$(printf 'Claimed by:\n'; printf '%s\n' "${TO[@]}")"
+        comment_returning_id "$n" "$claim_body"
+        my_cid="$LAST_COMMENT_ID"
     fi
 
-    # Re-read after claiming a previously queued issue to resolve two-host races
-    # deterministically without ever leaving `in hand` with zero claimants.
-    if [ "$was_in_hand" = 0 ] && [ "${#TO[@]}" -gt 0 ]; then
-        local fresh active_names=() others=()
-        fetch_issue "$n"
-        fresh="$ISSUE_JSON"
-        while IFS=$'\t' read -r id name; do
-            [ -n "$id" ] && [ -n "$name" ] || continue
-            valid_int_id "$id" || die_code "$EXIT_UNEXPECTED" "server returned invalid claimant label id '$id'"
-            active_names+=("$name")
-            keep=0
-            for other in "${TO[@]}"; do [ "$other" = "$name" ] && keep=1; done
-            if [ "$keep" = 0 ]; then
-                others+=("$name")
-            fi
-        done < <(claimants_of "$fresh")
+    # Single atomic POST attaching `in hand` + all claimant labels together.
+    local post_ids_json
+    post_ids_json="$(printf '%s\n' "${post_ids[@]}" | jq -sc '{labels: map(tonumber)}')"
+    api POST "/issues/$n/labels" "$post_ids_json"
 
-        if [ "${#others[@]}" -gt 0 ]; then
-            local comments_json active_json winner="" we_won=0
-            api_all "/issues/$n/comments"
-            comments_json="$API_ALL_JSON"
-            active_json="$(printf '%s\n' "${active_names[@]}" | jq -Rsc 'split("\n")[:-1]')"
-            winner="$(determine_claim_winner "$comments_json" "$active_json")"
-            for other in "${TO[@]}"; do
-                [ "$other" = "$winner" ] && we_won=1
-            done
-            if [ "$we_won" = 0 ]; then
+    # Short settle pause then comment-only tie-break over the current epoch.
+    if [ -n "$my_cid" ]; then
+        local settle="${BACKLOG_CLAIM_SETTLE:-0.05}" winner_line="" winner_id="" winner_disp=""
+        if [ "$settle" != "0" ] && [ -n "$settle" ]; then
+            sleep "$settle" 2>/dev/null || true
+        fi
+        api_all "/issues/$n/comments"
+        winner_line="$(determine_claim_winner "$API_ALL_JSON")"
+        if [ -n "$winner_line" ]; then
+            winner_id="${winner_line%%$'\t'*}"
+            winner_disp="${winner_line#*$'\t'}"
+            if [ "$winner_id" != "$my_cid" ]; then
                 # Back off: remove ONLY our own claimant label(s), leaving `in hand` and winner intact.
-                for id in "${added_ids[@]}"; do
+                for id in "${added_claimant_ids[@]+"${added_claimant_ids[@]}"}"; do
                     api DELETE "/issues/$n/labels/$id" || true
                 done
-                RACE_WINNER="$(clean_single_line "${winner:-${others[0]}}")"
+                RACE_WINNER="$(clean_single_line "$winner_disp")"
                 return 2
             fi
         fi
@@ -2275,18 +2479,22 @@ cmd_unblock() {
         )
         comment_from_file "$n" "$TMP/unblock-msg"
         rm -f "$TMP/unblock-msg" "$TMP/msg-text"
+    else
+        comment "$n" "Unblocked"
     fi
     del_label "$n" blocked
     echo "#$n unblocked: back in the queue"
 }
 
 cmd_release() {
-    local n it fresh remaining=""
+    local n it fresh remaining="" removed_who="" rem_who=""
     n="$(num "${1:-}" release)"
     load_labels
     fetch_open_task "$n"
     it="$ISSUE_JSON"
     has_label "$it" "in hand" || die "#$n is not in hand"
+    removed_who="$(claimants_of "$it" | cut -f2 | awk 'NR>1{printf "; "} {printf "%s", $0}' || true)"
+    removed_who="$(clean_single_line "$removed_who")"
     drop_claimants "$n" "$it"
     # Remove `in hand` only if no claimant remains on the issue.
     fetch_issue "$n"
@@ -2294,23 +2502,33 @@ cmd_release() {
     remaining="$(claimants_of "$fresh" || true)"
     if [ -z "$remaining" ]; then
         del_label "$n" "in hand"
-        comment "$n" "Released"
-        echo "#$n released: back in the queue"
+        comment "$n" "Released${removed_who:+ (was: $removed_who)}"
+        printf '#%s released%s: back in the queue\n' "$n" "${removed_who:+ (was: $removed_who)}"
     else
-        echo "#$n released (still held by another claimant)"
+        rem_who="$(printf '%s\n' "$remaining" | cut -f2 | awk 'NR>1{printf "; "} {printf "%s", $0}' || true)"
+        rem_who="$(clean_single_line "$rem_who")"
+        printf '#%s released%s (still held by: %s)\n' "$n" "${removed_who:+ (removed: $removed_who)}" "$rem_who"
     fi
 }
 
 finish() {
-    local how="$1" n it l
+    local how="$1" n it l prefix="Done"
+    [ "$how" = drop ] && prefix="Dropped"
     n="$(num "${2:-}" "$how")"; shift 2
     parse_message_args "$how" 0 "$@"
     load_labels
     fetch_open_task "$n"
     it="$ISSUE_JSON"
     if [ "$MSG_HAS_TEXT" = 1 ]; then
-        comment_from_file "$n" "$TMP/msg-text"
-        rm -f "$TMP/msg-text"
+        (
+            umask 077
+            printf '%s: ' "$prefix" > "$TMP/finish-msg"
+            cat "$TMP/msg-text" >> "$TMP/finish-msg"
+        )
+        comment_from_file "$n" "$TMP/finish-msg"
+        rm -f "$TMP/finish-msg" "$TMP/msg-text"
+    else
+        comment "$n" "$prefix"
     fi
     for l in "in hand" blocked; do has_label "$it" "$l" && del_label "$n" "$l"; done
     drop_claimants "$n" "$it"

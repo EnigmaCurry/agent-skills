@@ -112,12 +112,147 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Validate inputs strictly (pinned to LC_ALL=C).
-valid_bind() {
-    local LC_ALL=C s="$1"
-    [[ "$s" =~ ^[A-Za-z0-9.:-]+$ ]] || return 1
-    [[ "$s" != -* && "$s" != .* && "$s" != *..* ]]
+# BEGIN SHARED HOST CLASSIFIER
+# Strictly classify a URL host or --bind address without globs on arbitrary text.
+# Usage: classify_host RAW_HOST [url|bind]
+# Outputs one of: invalid | wildcard | loopback-ip | private-ip | public-ip | localhost | public
+classify_host() {
+    local LC_ALL=C raw="${1:-}" mode="${2:-url}"
+    [ -n "$raw" ] || { printf 'invalid'; return 0; }
+    # Reject whitespace, control chars, userinfo, paths, query, fragment, percent-encoding.
+    if [[ "$raw" =~ [[:space:][:cntrl:]/@?#%] ]]; then
+        printf 'invalid'
+        return 0
+    fi
+
+    local is_bracketed=0 inner=""
+    case "$raw" in
+        '['*|*']')
+            if [[ "$raw" =~ ^\[([^][]+)\]$ ]]; then
+                is_bracketed=1
+                inner="${BASH_REMATCH[1]}"
+                # Bracketed host MUST be an IPv6 literal (contains ':').
+                [[ "$inner" == *:* ]] || { printf 'invalid'; return 0; }
+            else
+                printf 'invalid'
+                return 0
+            fi ;;
+        *:*)
+            if [ "$mode" = "url" ]; then
+                printf 'invalid'
+                return 0
+            fi
+            inner="$raw" ;;
+    esac
+
+    # IPv6 literal path (bracketed in URLs; bare or bracketed in --bind).
+    if [ "$is_bracketed" = 1 ] || [ -n "$inner" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$inner" <<'PY'
+import ipaddress, sys
+s = sys.argv[1]
+try:
+    ip = ipaddress.IPv6Address(s)
+except ValueError:
+    print("invalid", end="")
+    sys.exit(0)
+if ip.is_unspecified:
+    print("wildcard", end="")
+elif ip == ipaddress.IPv6Address("::1"):
+    print("loopback-ip", end="")
+elif ip in ipaddress.IPv6Network("fc00::/7") or ip in ipaddress.IPv6Network("fe80::/10"):
+    print("private-ip", end="")
+else:
+    print("public-ip", end="")
+PY
+            return 0
+        fi
+        # Fallback when python3 is absent: strict hex/colon check; only unspecified
+        # is wildcard, any other valid IPv6 literal is treated conservatively as public-ip.
+        if [[ "$inner" =~ ^[0-9a-fA-F:]+$ ]]; then
+            if [[ "$inner" =~ ^[0:]+$ ]]; then
+                printf 'wildcard'
+            else
+                printf 'public-ip'
+            fi
+        else
+            printf 'invalid'
+        fi
+        return 0
+    fi
+
+    # Reject trailing dot on an IP literal (canonical or non-canonical numeric/hex).
+    local check="$raw"
+    if [[ "$raw" == *. ]]; then
+        local nodot="${raw%.}"
+        if [[ "$nodot" =~ ^([0-9]+|0[xX][0-9a-fA-F]+)(\.([0-9]+|0[xX][0-9a-fA-F]+))*$ ]]; then
+            printf 'invalid'
+            return 0
+        fi
+    fi
+
+    # Reject non-canonical numeric IPv4 forms (decimal int, hex, octal, short forms).
+    if [[ "$check" =~ ^([0-9]+|0[xX][0-9a-fA-F]+)(\.([0-9]+|0[xX][0-9a-fA-F]+))*$ ]]; then
+        local IFS='.'
+        local -a parts=()
+        read -r -a parts <<<"$check"
+        [ "${#parts[@]}" -eq 4 ] || { printf 'invalid'; return 0; }
+        local p
+        for p in "${parts[@]}"; do
+            [[ "$p" =~ ^(0|[1-9][0-9]{0,2})$ ]] || { printf 'invalid'; return 0; }
+            [ "$p" -le 255 ] || { printf 'invalid'; return 0; }
+        done
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$check" <<'PY'
+import ipaddress, sys
+ip = ipaddress.IPv4Address(sys.argv[1])
+if ip.is_unspecified:
+    print("wildcard", end="")
+elif ip in ipaddress.IPv4Network("127.0.0.0/8"):
+    print("loopback-ip", end="")
+elif (
+    ip in ipaddress.IPv4Network("10.0.0.0/8")
+    or ip in ipaddress.IPv4Network("172.16.0.0/12")
+    or ip in ipaddress.IPv4Network("192.168.0.0/16")
+    or ip in ipaddress.IPv4Network("169.254.0.0/16")
+):
+    print("private-ip", end="")
+else:
+    print("public-ip", end="")
+PY
+            return 0
+        fi
+        local a="${parts[0]}" b="${parts[1]}" c="${parts[2]}" d="${parts[3]}"
+        if [ "$a" -eq 0 ] && [ "$b" -eq 0 ] && [ "$c" -eq 0 ] && [ "$d" -eq 0 ]; then
+            printf 'wildcard'
+        elif [ "$a" -eq 127 ]; then
+            printf 'loopback-ip'
+        elif [ "$a" -eq 10 ] || { [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ]; } \
+            || { [ "$a" -eq 192 ] && [ "$b" -eq 168 ]; } \
+            || { [ "$a" -eq 169 ] && [ "$b" -eq 254 ]; }; then
+            printf 'private-ip'
+        else
+            printf 'public-ip'
+        fi
+        return 0
+    fi
+
+    # Exact hostname `localhost` (case-insensitive; NOT `localhost.`).
+    if [ "${raw,,}" = "localhost" ]; then
+        printf 'localhost'
+        return 0
+    fi
+
+    # Every other valid hostname (regardless of prefix like 10.evil.example or fda.gov) is public.
+    if [[ "$raw" =~ ^[A-Za-z0-9.-]+$ ]] && [[ "$raw" != -* && "$raw" != .* && "$raw" != *..* ]]; then
+        printf 'public'
+    else
+        printf 'invalid'
+    fi
 }
+# END SHARED HOST CLASSIFIER
+
+# Validate inputs strictly (pinned to LC_ALL=C).
 valid_user() {
     local LC_ALL=C s="$1"
     [[ "$s" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || return 1
@@ -128,21 +263,26 @@ valid_email() {
     [[ "$s" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]]
 }
 
-valid_bind "$BIND" || usage_err "invalid bind address: $BIND"
-case "$BIND" in
-    0.0.0.0|::|0:0:0:0:0:0:0:0)
+BIND_CLASS=""
+BIND_CLASS="$(classify_host "$BIND" bind)"
+IS_LOOPBACK=0
+case "$BIND_CLASS" in
+    wildcard)
         usage_err "refusing wildcard bind address '$BIND': choose 127.0.0.1 or a specific private interface IP" ;;
+    loopback-ip)
+        IS_LOOPBACK=1 ;;
+    private-ip|public-ip)
+        IS_LOOPBACK=0 ;;
+    *)
+        usage_err "invalid bind address '$BIND': must be a canonical IPv4 or IPv6 literal" ;;
 esac
+BIND="${BIND#[}"
+BIND="${BIND%]}"
 [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || usage_err "invalid port: $PORT"
 valid_user "$ADMIN_USER" || usage_err "invalid username: $ADMIN_USER"
 [ -n "$ADMIN_EMAIL" ] || ADMIN_EMAIL="${ADMIN_USER}@localhost.invalid"
 valid_email "$ADMIN_EMAIL" || usage_err "invalid email: $ADMIN_EMAIL"
 [[ "$POLL_TIMEOUT" =~ ^[0-9]+$ ]] && [ "$POLL_TIMEOUT" -ge 1 ] || usage_err "invalid --poll-timeout: $POLL_TIMEOUT"
-
-IS_LOOPBACK=0
-case "${BIND,,}" in
-    127.*|::1|localhost) IS_LOOPBACK=1 ;;
-esac
 
 if [[ "$BIND" == *:* ]]; then
     URL_HOST="[$BIND]"
@@ -194,6 +334,7 @@ fi
 
 TMP=""
 TMP="$(umask 077; mktemp -d)"
+mkdir -m 700 "$TMP/curl-home"
 CUR_CHILD_PID=""
 STAGED_FILES=()
 
@@ -516,12 +657,13 @@ elif [ "$SERVICE_ACTIVE" = 0 ]; then
     systemctl --user start forgejo
 fi
 
-# Bounded readiness poll (interruptible on INT/TERM; ignores ~/.curlrc; no redirects).
+# Bounded readiness poll (interruptible on INT/TERM; scrubbed env; no proxies/redirects).
 elapsed=0
 ready=0
 while [ "$elapsed" -lt "$POLL_TIMEOUT" ]; do
     rm -f "$TMP/poll.code"
-    curl -q -sS --proto '=http,https' --max-redirs 0 \
+    env -i PATH="$PATH" HOME="$TMP/curl-home" TMPDIR="$TMP" LC_ALL=C LANG=C \
+        curl -q -sS --noproxy '*' --proto '=http,https' --max-redirs 0 \
         --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' \
         -- "$BASE/" > "$TMP/poll.code" 2>/dev/null &
     CUR_CHILD_PID=$!

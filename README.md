@@ -88,14 +88,16 @@ Projects opt in explicitly via a `.forgejo-backlog` file at the git top level
 `BACKLOG_FORGEJO_REPO`. With no marker, commands exit cleanly with status `3`
 and touch nothing.
 
-Usage: `/backlog` to list, `/backlog add` to capture (use `-n - <<'EOF'` for
-notes with backticks or quotes, or `--` before a leading `-`), `/backlog next`
-to claim the top queued item, `/backlog done <id>` to close it, `/backlog block
-<id> "<question>"` when waiting on the user, and
-`bash skills/backlog/forgejo-setup --dry-run` to preview setting up a local
-Forgejo service. Run `bash skills/backlog/backlog --help` for the full CLI and
-exit codes (`write:issue,read:repository` token for daily use, or
-`write:issue,write:repository` to create repositories).
+Usage: `/backlog` to list, `/backlog add` to capture (options before `--`, one
+quoted subject, e.g. `add -p P3 -n "body" -- "- subject"`, or `-n - <<'EOF'`
+for notes with backticks or quotes), `/backlog next` to claim the top queued
+item, `/backlog done <id>` to close it, `/backlog block <id> "<question>"` when
+waiting on the user, and `bash skills/backlog/forgejo-setup --dry-run` to
+preview setting up a local Forgejo service. Run
+`bash skills/backlog/backlog --help` for the full CLI and exit codes
+(`write:issue,read:repository` token for daily use, or
+`write:issue,write:repository` to create repositories; ambient proxies are
+ignored unless `BACKLOG_PROXY` is set).
 
 Needs `curl`, `jq`, and `bash` (plus `git` for push-to-create, `flock` for
 same-host claim serialization, and `podman` + `systemd --user` for

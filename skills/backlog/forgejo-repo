@@ -29,7 +29,8 @@ Usage:
 
 Reads ${XDG_CONFIG_HOME:-~/.config}/forgejo/url and host-token
 (or $FORGEJO_TOKEN_FILE). Plain http:// to public hosts requires
-BACKLOG_ALLOW_HTTP=1.
+BACKLOG_ALLOW_HTTP=1. Ambient proxy variables are ignored; set
+BACKLOG_PROXY to opt in to an explicit proxy.
 USAGE
     exit 2
 }
@@ -97,21 +98,149 @@ valid_name() {
     [[ "$lc" != *.git && "$lc" != *.wiki ]]
 }
 
-is_private_or_loopback_host() {
-    local LC_ALL=C h="${1,,}"
-    h="${h#[}"; h="${h%]}"
-    case "$h" in
-        localhost|::1|127.*) return 0 ;;
-        10.*|192.168.*) return 0 ;;
-        172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 0 ;;
-        fc*|fd*|fe80:*) return 0 ;;
+# BEGIN SHARED HOST CLASSIFIER
+# Strictly classify a URL host or --bind address without globs on arbitrary text.
+# Usage: classify_host RAW_HOST [url|bind]
+# Outputs one of: invalid | wildcard | loopback-ip | private-ip | public-ip | localhost | public
+classify_host() {
+    local LC_ALL=C raw="${1:-}" mode="${2:-url}"
+    [ -n "$raw" ] || { printf 'invalid'; return 0; }
+    # Reject whitespace, control chars, userinfo, paths, query, fragment, percent-encoding.
+    if [[ "$raw" =~ [[:space:][:cntrl:]/@?#%] ]]; then
+        printf 'invalid'
+        return 0
+    fi
+
+    local is_bracketed=0 inner=""
+    case "$raw" in
+        '['*|*']')
+            if [[ "$raw" =~ ^\[([^][]+)\]$ ]]; then
+                is_bracketed=1
+                inner="${BASH_REMATCH[1]}"
+                # Bracketed host MUST be an IPv6 literal (contains ':').
+                [[ "$inner" == *:* ]] || { printf 'invalid'; return 0; }
+            else
+                printf 'invalid'
+                return 0
+            fi ;;
+        *:*)
+            if [ "$mode" = "url" ]; then
+                printf 'invalid'
+                return 0
+            fi
+            inner="$raw" ;;
     esac
-    return 1
+
+    # IPv6 literal path (bracketed in URLs; bare or bracketed in --bind).
+    if [ "$is_bracketed" = 1 ] || [ -n "$inner" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$inner" <<'PY'
+import ipaddress, sys
+s = sys.argv[1]
+try:
+    ip = ipaddress.IPv6Address(s)
+except ValueError:
+    print("invalid", end="")
+    sys.exit(0)
+if ip.is_unspecified:
+    print("wildcard", end="")
+elif ip == ipaddress.IPv6Address("::1"):
+    print("loopback-ip", end="")
+elif ip in ipaddress.IPv6Network("fc00::/7") or ip in ipaddress.IPv6Network("fe80::/10"):
+    print("private-ip", end="")
+else:
+    print("public-ip", end="")
+PY
+            return 0
+        fi
+        # Fallback when python3 is absent: strict hex/colon check; only unspecified
+        # is wildcard, any other valid IPv6 literal is treated conservatively as public-ip.
+        if [[ "$inner" =~ ^[0-9a-fA-F:]+$ ]]; then
+            if [[ "$inner" =~ ^[0:]+$ ]]; then
+                printf 'wildcard'
+            else
+                printf 'public-ip'
+            fi
+        else
+            printf 'invalid'
+        fi
+        return 0
+    fi
+
+    # Reject trailing dot on an IP literal (canonical or non-canonical numeric/hex).
+    local check="$raw"
+    if [[ "$raw" == *. ]]; then
+        local nodot="${raw%.}"
+        if [[ "$nodot" =~ ^([0-9]+|0[xX][0-9a-fA-F]+)(\.([0-9]+|0[xX][0-9a-fA-F]+))*$ ]]; then
+            printf 'invalid'
+            return 0
+        fi
+    fi
+
+    # Reject non-canonical numeric IPv4 forms (decimal int, hex, octal, short forms).
+    if [[ "$check" =~ ^([0-9]+|0[xX][0-9a-fA-F]+)(\.([0-9]+|0[xX][0-9a-fA-F]+))*$ ]]; then
+        local IFS='.'
+        local -a parts=()
+        read -r -a parts <<<"$check"
+        [ "${#parts[@]}" -eq 4 ] || { printf 'invalid'; return 0; }
+        local p
+        for p in "${parts[@]}"; do
+            [[ "$p" =~ ^(0|[1-9][0-9]{0,2})$ ]] || { printf 'invalid'; return 0; }
+            [ "$p" -le 255 ] || { printf 'invalid'; return 0; }
+        done
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$check" <<'PY'
+import ipaddress, sys
+ip = ipaddress.IPv4Address(sys.argv[1])
+if ip.is_unspecified:
+    print("wildcard", end="")
+elif ip in ipaddress.IPv4Network("127.0.0.0/8"):
+    print("loopback-ip", end="")
+elif (
+    ip in ipaddress.IPv4Network("10.0.0.0/8")
+    or ip in ipaddress.IPv4Network("172.16.0.0/12")
+    or ip in ipaddress.IPv4Network("192.168.0.0/16")
+    or ip in ipaddress.IPv4Network("169.254.0.0/16")
+):
+    print("private-ip", end="")
+else:
+    print("public-ip", end="")
+PY
+            return 0
+        fi
+        local a="${parts[0]}" b="${parts[1]}" c="${parts[2]}" d="${parts[3]}"
+        if [ "$a" -eq 0 ] && [ "$b" -eq 0 ] && [ "$c" -eq 0 ] && [ "$d" -eq 0 ]; then
+            printf 'wildcard'
+        elif [ "$a" -eq 127 ]; then
+            printf 'loopback-ip'
+        elif [ "$a" -eq 10 ] || { [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ]; } \
+            || { [ "$a" -eq 192 ] && [ "$b" -eq 168 ]; } \
+            || { [ "$a" -eq 169 ] && [ "$b" -eq 254 ]; }; then
+            printf 'private-ip'
+        else
+            printf 'public-ip'
+        fi
+        return 0
+    fi
+
+    # Exact hostname `localhost` (case-insensitive; NOT `localhost.`).
+    if [ "${raw,,}" = "localhost" ]; then
+        printf 'localhost'
+        return 0
+    fi
+
+    # Every other valid hostname (regardless of prefix like 10.evil.example or fda.gov) is public.
+    if [[ "$raw" =~ ^[A-Za-z0-9.-]+$ ]] && [[ "$raw" != -* && "$raw" != .* && "$raw" != *..* ]]; then
+        printf 'public'
+    else
+        printf 'invalid'
+    fi
 }
+# END SHARED HOST CLASSIFIER
 
 HTTP_WARNED=0
 validate_server_url() {
-    local LC_ALL=C u="$1" scheme rest authority host_only
+    local LC_ALL=C u="$1" scheme rest authority host_only hclass=""
     if [[ "$u" =~ [[:space:][:cntrl:]] ]]; then
         die "Forgejo URL must not contain whitespace or control characters"
     fi
@@ -142,17 +271,23 @@ validate_server_url() {
         fi
     fi
     [ -n "$host_only" ] && [ "$host_only" != "[]" ] || die "Forgejo URL is missing a host"
+    hclass="$(classify_host "$host_only" url)"
+    case "$hclass" in
+        invalid)  die "Forgejo URL has an invalid host" ;;
+        wildcard) die "Forgejo URL cannot use an unspecified wildcard address" ;;
+    esac
     if [ "$scheme" = http ]; then
-        if is_private_or_loopback_host "$host_only"; then
-            if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ] && [ "$HTTP_WARNED" = 0 ]; then
-                printf '%s: warning: using plaintext http:// to %s (set BACKLOG_ALLOW_HTTP=1 to silence)\n' "$PROG" "$authority" >&2
-                HTTP_WARNED=1
-            fi
-        else
-            if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ]; then
-                die "refusing plaintext http:// to non-private host $authority (use https:// or set BACKLOG_ALLOW_HTTP=1)"
-            fi
-        fi
+        case "$hclass" in
+            loopback-ip|private-ip|localhost)
+                if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ] && [ "$HTTP_WARNED" = 0 ]; then
+                    printf '%s: warning: using plaintext http:// to %s (set BACKLOG_ALLOW_HTTP=1 to silence)\n' "$PROG" "$authority" >&2
+                    HTTP_WARNED=1
+                fi ;;
+            *)
+                if [ "${BACKLOG_ALLOW_HTTP:-0}" != 1 ]; then
+                    die "refusing plaintext http:// to non-private host $authority (use https:// or set BACKLOG_ALLOW_HTTP=1)"
+                fi ;;
+        esac
     fi
 }
 
@@ -164,7 +299,14 @@ name="$2"
 valid_name "$name" || \
     die "\"$name\" is not a valid repository name: use ASCII letters, digits, '-', '_' and '.' (at most 100, no leading '-' or '.', no '..', not ending in .git/.wiki)"
 
+if [ -n "${BACKLOG_PROXY:-}" ]; then
+    if [[ "$BACKLOG_PROXY" =~ [[:space:][:cntrl:]] ]]; then
+        die "BACKLOG_PROXY must not contain whitespace or control characters"
+    fi
+fi
+
 TMP="$(umask 077; mktemp -d)"
+mkdir -m 700 "$TMP/curl-home"
 CUR_CHILD_PID=""
 cleanup() {
     if [ -n "$CUR_CHILD_PID" ]; then
@@ -206,13 +348,19 @@ api() {
         -H "@$TMP/auth"
         -H 'Accept: application/json'
     )
+    if [ -n "${BACKLOG_PROXY:-}" ]; then
+        args+=(--proxy "$BACKLOG_PROXY")
+    else
+        args+=(--noproxy '*')
+    fi
     if [ -n "$data_file" ]; then
         args+=(-H 'Content-Type: application/json' --data-binary "@$data_file")
     fi
     old_umask="$(umask)"
     umask 077
     rm -f "$TMP/body" "$TMP/code"
-    curl "${args[@]}" -- "$server/api/v1$path" > "$TMP/code" 2>/dev/null &
+    env -i PATH="$PATH" HOME="$TMP/curl-home" TMPDIR="$TMP" LC_ALL=C LANG=C \
+        curl "${args[@]}" -- "$server/api/v1$path" > "$TMP/code" 2>/dev/null &
     CUR_CHILD_PID=$!
     wait "$CUR_CHILD_PID" || rc=$?
     CUR_CHILD_PID=""

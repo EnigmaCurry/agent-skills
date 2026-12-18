@@ -1555,17 +1555,16 @@ else
 fi
 assert_eq "unblock #3 returns to queue" "$(run_bl -C "$PROJ" unblock 3 "Use 3000")" "#3 unblocked: back in the queue"
 
-# Deterministic exhaustive interleaving harness (replaces randomized 20x loops):
-# Runs real `skills/backlog/backlog` subprocesses across 559 deterministic orderings
-# covering 2 & 3 racers (distinct + same-name), delayed W1, third-party release/block/done
-# at every step, stalling (> half_stale & > STALE_SEC) at every step, SIGKILL at every
-# step, HTTP 403 comment deletes, and unprewarmed labels, asserting I1-I4 on every ordering.
+# Deterministic exhaustive interleaving harness:
+# Runs real `skills/backlog/backlog` subprocesses across 600 invariant orderings
+# (559 coarse-phase exhaustive + 12 fine-grained step-6/undo/3P + 29 named ATK-1/2/4/6/8)
+# plus 2 explicitly labeled documented-residual (J6) recovery cases (ATK-3 & ATK-5).
 set +e
 interleave_out="$(PATH="$ORIG_PATH" python3 "$REPO/tests/claim_interleave.py" "$BACKLOG" 2>&1)"; interleave_rc=$?
 set -e
 printf '  %s\n' "$interleave_out"
-if [ "$interleave_rc" -eq 0 ] && grep -q 'failed=0 ' <<<"$interleave_out"; then
-    ok "I1-I4: deterministic exhaustive interleaving harness ($(grep -oE 'total=[0-9]+' <<<"$interleave_out"))"
+if [ "$interleave_rc" -eq 0 ] && grep -q 'failed=0 ' <<<"$interleave_out" && grep -q 'documented_residual_recovery=2/2' <<<"$interleave_out"; then
+    ok "I1-I4: deterministic interleaving harness ($(grep -oE 'invariant_orderings=[0-9]+' <<<"$interleave_out"), $(grep -oE 'documented_residual_recovery=[0-9]+/[0-9]+' <<<"$interleave_out"))"
 else
     bad "I1-I4: deterministic exhaustive interleaving harness failed (rc=$interleave_rc)" "$interleave_out"
 fi
@@ -1957,6 +1956,22 @@ fr_pub="$(HOME="$FAKE_HOME" XDG_CONFIG_HOME="$PUB_FR_CFG" bash "$FORGEJO_REPO" c
 set -e
 assert_eq "M1: forgejo-repo refuses public plain http:// without BACKLOG_ALLOW_HTTP=1" "$rc" "1"
 assert_contains "M1: forgejo-repo refusal mentions BACKLOG_ALLOW_HTTP=1" "$fr_pub" "BACKLOG_ALLOW_HTTP=1"
+set +e
+FORGEJO_CONNECT_TIMEOUT=0 run_fr check brand-new-repo >/dev/null 2>&1; rc_fn1=$?
+fr_num2="$(FORGEJO_MAX_TIME=99999999999999999999 run_fr check brand-new-repo 2>&1)"; rc_fn2=$?
+set -e
+assert_eq "J4: forgejo-repo rejects FORGEJO_CONNECT_TIMEOUT=0 (exits 2)" "$rc_fn1" "2"
+assert_eq "J4: forgejo-repo rejects overflowing FORGEJO_MAX_TIME (exits 2)" "$rc_fn2" "2"
+assert_not_contains "J4: forgejo-repo numeric check emits no raw bash error" "$fr_num2" "integer expected"
+set +e
+fs_num1="$(bash "$FORGEJO_SETUP" --dry-run --poll-timeout 99999999999999999999 2>&1)"; rc_fs1=$?
+FORGEJO_POLL_INTERVAL=0 bash "$FORGEJO_SETUP" --dry-run >/dev/null 2>&1; rc_fs2=$?
+FORGEJO_POLL_INTERVAL=999 bash "$FORGEJO_SETUP" --dry-run >/dev/null 2>&1; rc_fs3=$?
+set -e
+assert_eq "J4: forgejo-setup rejects overflowing --poll-timeout (exits 2)" "$rc_fs1" "2"
+assert_eq "J4: forgejo-setup rejects FORGEJO_POLL_INTERVAL=0 (exits 2)" "$rc_fs2" "2"
+assert_eq "J4: forgejo-setup rejects FORGEJO_POLL_INTERVAL=999 (exits 2)" "$rc_fs3" "2"
+assert_not_contains "J4: forgejo-setup numeric check emits no raw bash error" "$fs_num1" "integer expected"
 
 # ---------------------------------------------------------------------------
 # 10. forgejo-setup: fixture-backed stubs, REAL ss port check (H2),

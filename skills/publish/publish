@@ -37,7 +37,8 @@ usage: publish [FILE | -] [--permanent] [--title T] [--expires D]
        publish setup-command [PROFILE] [--permanent]
 
   Publish a file and print its link.  Org and Markdown become styled HTML
-  pages; any other file is uploaded as it is.
+  pages; any other file is uploaded as it is.  A page gets a table of
+  contents built from its headings: do not write one into the document.
 
   Without --permanent the link is signed and temporary: it goes to the
   self-emptying bucket, and the page is deleted when its lifetime is up.

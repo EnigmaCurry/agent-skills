@@ -59,10 +59,22 @@ always, for a permanent page.
   Start the document with a `# Heading`: it becomes the page title and
   the file name. Or pass `--title T`.
 
+  **Never write a table of contents into the document.** The page
+  builds its own from the headings (a sidebar on a wide screen), so one
+  in the Markdown shows up as a second, duplicate table of contents.
+  That means no "Contents" / "Table of Contents" section, no list of
+  links to the document's own sections (`- [Setup](#setup)`), and no
+  `[TOC]` / `[[_TOC_]]` marker — in anything you write or generate for
+  publishing, whether piped on stdin or saved to a file first. Give the
+  document good headings instead: they are the table of contents.
+
 - **An existing file:** `publish FILE [--permanent]`. Org (`.org`) and
   Markdown (`.md`, `.markdown`) become an HTML page, published together
   with their source, which the page links to; images they reference by
   relative path come along. Any other file is uploaded as it is.
+  If a file the user wrote already has its own table of contents, do
+  not edit it out on your own: mention that the page will show two, and
+  offer to remove it.
 
 The URL comes from the file's path and the bucket, so publishing the
 same file again in the same mode **replaces** it at the same URL (a

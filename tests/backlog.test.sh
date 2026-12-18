@@ -673,6 +673,20 @@ class Handler(BaseHTTPRequestHandler):
         if not self.check_auth():
             return
         parts = [p for p in path.split("/") if p]
+        if len(parts) == 8 and parts[:3] == ["api", "v1", "repos"] and parts[5] == "issues" and parts[6] == "comments":
+            with lock:
+                r = get_repo(parts[3], parts[4])
+                cid = int(parts[7])
+                if r:
+                    for num, cms in r["comments"].items():
+                        new_cms = [c for c in cms if c["id"] != cid]
+                        if len(new_cms) != len(cms):
+                            r["comments"][num] = new_cms
+                            if num in r["issues"]:
+                                r["issues"][num]["comments"] = len(new_cms)
+                            break
+            self.send_json(204, {})
+            return
         if len(parts) == 9 and parts[:3] == ["api", "v1", "repos"] and parts[5] == "issues" and parts[7] == "labels":
             with lock:
                 r = get_repo(parts[3], parts[4])
@@ -1634,7 +1648,8 @@ for iter in $(seq 1 20); do
     wait "$p1"; r1=$?; wait "$p2"; r2=$?
     set -e
     st52="$(run_bl -C "$PROJ" show 52 --json)"
-    has_unmangled="$(jq -e --arg nm "$COMMA_AGENT" 'any(.comments[]; .body == ("<!-- backlog:claim -->\nClaimed by:\n" + $nm))' <<<"$st52" >/dev/null && echo 1 || echo 0)"
+    w52="$(jq -r '.claimants[0] // ""' <<<"$st52")"
+    has_unmangled="$(jq -e --arg nm "$w52" 'any(.comments[]; .body == ("<!-- backlog:claim -->\nClaimed by:\n" + $nm))' <<<"$st52" >/dev/null && echo 1 || echo 0)"
     if ! { { [ "$r1" = 0 ] && [ "$r2" = 7 ]; } || { [ "$r1" = 7 ] && [ "$r2" = 0 ]; }; } \
         || [ "$has_unmangled" != 1 ] \
         || ! jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$st52" >/dev/null; then
@@ -1643,6 +1658,15 @@ for iter in $(seq 1 20); do
     fi
 done
 assert_eq "F4: 20x randomized comma/quotes/unicode claimant races had 0 failures" "$f4d_fails" "0"
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":52}' "$BASE_URL/__test/reset_issue" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":52,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' "$BASE_URL/__test/sym_barrier" >/dev/null
+BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 52 --to "$COMMA_AGENT" >/dev/null
+st52_solo="$(run_bl -C "$PROJ" show 52 --json)"
+if jq -e --arg nm "$COMMA_AGENT" '.claimants == [$nm] and any(.comments[]; .body == ("<!-- backlog:claim -->\nClaimed by:\n" + $nm))' <<<"$st52_solo" >/dev/null; then
+    ok "F4: comma/quotes/unicode claimant stored unmangled on its own line"
+else
+    bad "F4: comma/quotes/unicode solo claim" "$st52_solo"
+fi
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":52,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' "$BASE_URL/__test/sym_barrier" >/dev/null
 
 # G2: Orphan claim scenarios (fresh crash, stale crash, release clearing orphan, crash + 2 live racers x20)
@@ -1662,7 +1686,8 @@ else
     bad "G2: claim after orphan release" "$st53_after"
 fi
 
-# G2b: Fresh orphan crash comment + live victim -> loser withdraws AND strips `in hand` (never in hand with 0 claimants!)
+# G2b: Fresh orphan crash comment + live victim -> loser withdraws, deletes own comment, strips `in hand`,
+#      and retrying after expiry by the SAME agent wins cleanly!
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
     -d '{"number":53,"age_sec":1,"body":"<!-- backlog:claim -->\nClaimed by:\ncrashed-fresh"}' \
@@ -1676,6 +1701,13 @@ if jq -e '.stands == "queued" and (.claimants | length == 0) and (all(.all_label
     ok "G2: fresh orphan withdrawal leaves issue cleanly queued (NEVER in hand with 0 claimants)"
 else
     bad "G2: fresh orphan left bad state" "$st53_fresh"
+fi
+BACKLOG_CLAIM_STALE_SEC=0 BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null
+st53_retry="$(run_bl -C "$PROJ" show 53 --json)"
+if jq -e '.stands == "in hand" and .claimants == ["alice@testbox"]' <<<"$st53_retry" >/dev/null; then
+    ok "G2: same agent retrying after orphan expiry wins cleanly (no self-defeat)"
+else
+    bad "G2: same agent retry after orphan expiry" "$st53_retry"
 fi
 
 # G2c: Stale orphan crash comment (age 120s > BACKLOG_CLAIM_STALE_SEC=30, server timestamps) -> ignored, live racer wins!

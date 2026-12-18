@@ -2370,12 +2370,17 @@ determine_claim_winner() {
             | . as $cm
             | (.body | claim_names) as $names
             | select(($names | length) > 0)
-            | ($has_ih and any($names[]; . as $w | ($active | index($w)) != null)) as $backed
-            | (($cm.created_at | parse_ts) as $cts
+            | {id: ($cm.id | tonumber), created_at: $cm.created_at, names: $names, display: ($names | join("; "))}
+          ]
+        | group_by(.display)
+        | map(max_by(.id))
+        | [ .[]
+            | ($has_ih and any(.names[]; . as $w | ($active | index($w)) != null)) as $backed
+            | ((.created_at | parse_ts) as $cts
                 | if ($now_s != null and $cts != null) then ($now_s - $cts) else 0 end
               ) as $age
             | select($backed or ($age <= $stale))
-            | {id: ($cm.id | tonumber), display: ($names | join("; "))}
+            | {id: .id, display: .display}
           ]
         | sort_by(.id)
         | if length > 0 then "\(.[0].id)\t\(.[0].display)" else empty end'
@@ -2472,11 +2477,14 @@ claim_it() {
             winner_id="${winner_line%%$'\t'*}"
             winner_disp="${winner_line#*$'\t'}"
             if [ "$winner_id" != "$my_cid" ]; then
-                # Back off: remove our own claimant label(s), then verify consistency so
-                # the issue is never left `in hand` with zero claimants.
+                # Back off: remove our own claimant label(s) and withdrawn claim comment,
+                # then verify consistency so the issue is never left `in hand` with zero claimants.
                 for id in "${added_claimant_ids[@]+"${added_claimant_ids[@]}"}"; do
                     api DELETE "/issues/$n/labels/$id" || true
                 done
+                if valid_int_id "$my_cid"; then
+                    api_raw DELETE "/repos/$REPO/issues/comments/$my_cid" "" 1 || true
+                fi
                 fetch_issue "$n"
                 fresh2="$ISSUE_JSON"
                 rem2="$(claimants_of "$fresh2" || true)"

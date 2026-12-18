@@ -108,6 +108,7 @@ BAD_TOK="tok-bad-401-denied"
 FORBID_TOK="tok-forbid-403-denied"
 
 python3 - "$PORT_FILE" "$REDIR_PORT" "$DEL_LOG" "$GOOD_TOK" "$HOST_TOK" "$BAD_TOK" "$FORBID_TOK" <<'PY' &
+from datetime import datetime, timedelta, timezone
 import json
 import random
 import sys
@@ -115,6 +116,9 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+def iso_utc(offset_sec=0):
+    return (datetime.now(timezone.utc) + timedelta(seconds=offset_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 port_file, redir_port, del_log, good_tok, host_tok, bad_tok, forbid_tok = sys.argv[1:8]
 redir_port = int(redir_port)
@@ -431,6 +435,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"count": state["label_post_counts"].get(num, 0)})
             return
 
+        if path == "/__test/inject_comment":
+            body = self.read_json()
+            with lock:
+                r = get_repo("alice", "demo")
+                num = int(body["number"])
+                cid = state["next_comment_id"]
+                state["next_comment_id"] += 1
+                age_sec = int(body.get("age_sec", 0))
+                cm = {
+                    "id": cid,
+                    "user": {"login": body.get("user", "alice")},
+                    "created_at": iso_utc(-age_sec),
+                    "body": body.get("body", ""),
+                }
+                r["comments"].setdefault(num, []).append(cm)
+                r["issues"][num]["comments"] = len(r["comments"][num])
+            self.send_json(201, cm)
+            return
+
         if path == "/__test/evil_label_issue":
             body = self.read_json()
             with lock:
@@ -563,15 +586,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 # One-sided remote race injection: remote claimant wins comment ID first!
                 rkey = (r["full_name"].lower(), num)
-                if rkey in state["race_inject"] and body.get("body", "").startswith("Claimed by:"):
+                if rkey in state["race_inject"] and (body.get("body", "").startswith("<!-- backlog:claim -->") or body.get("body", "").startswith("Claimed by:")):
                     other = state["race_inject"].pop(rkey)
                     rcid = state["next_comment_id"]
                     state["next_comment_id"] += 1
                     r["comments"].setdefault(num, []).append({
                         "id": rcid,
                         "user": {"login": "alice"},
-                        "created_at": "2026-01-03T00:00:00Z",
-                        "body": f"Claimed by:\n{other}\n",
+                        "created_at": iso_utc(0),
+                        "body": f"<!-- backlog:claim -->\nClaimed by:\n{other}\n",
                     })
                     other_lb = ensure_label_obj(r, other, "#1d76db", "claimant")
                     ih_lb = ensure_label_obj(r, "in hand", "#0e8a16", "")
@@ -585,7 +608,7 @@ class Handler(BaseHTTPRequestHandler):
                 cm = {
                     "id": cid,
                     "user": {"login": "alice"},
-                    "created_at": "2026-01-03T00:00:00Z",
+                    "created_at": iso_utc(0),
                     "body": body.get("body", ""),
                 }
                 r["comments"].setdefault(num, []).append(cm)
@@ -739,6 +762,8 @@ assert_eq "runs via bash without +x" "$ver_out" "backlog 0.5.0"
 
 help_out="$(run_bl --help)"
 assert_contains "--help documents exit codes including 8" "$help_out" "unexpected server response"
+assert_contains "G5: --help shows required note arg without outer brackets" "$help_out" "note N (--file PATH | - | [--] TEXT)"
+assert_contains "G5: --help shows required block arg without outer brackets" "$help_out" "block N (--file PATH | - | [--] QUESTION)"
 
 set +e
 setup_passthru="$(run_bl setup --help 2>&1)"; rc=$?
@@ -963,15 +988,20 @@ for bad_host in \
     "999.0.0.1:3000" \
     "0.0.0.0:3000" \
     "[::]:3000" \
-    "[::0]:3000"
+    "[::0]:3000" \
+    "127.0.0.1:0" \
+    "127.0.0.1:65536" \
+    "127.0.0.1:99999" \
+    "[::1]:0" \
+    "[::1]:65536"
 do
     set +e
     BACKLOG_FORGEJO_URL="http://$bad_host" run_bl -C "$PROJ" list >/dev/null 2>&1; rc=$?
     set -e
-    assert_eq "F1: invalid/wildcard host $bad_host rejected outright (exits 2)" "$rc" "2"
+    assert_eq "F1/G5: invalid/wildcard/bad-port host $bad_host rejected outright (exits 2)" "$rc" "2"
 done
 
-# F1: Python3-absent fallback classifies strict IPv4 properly and treats hostnames/IPv6 as public
+# F1/G5: Python3-absent fallback classifies strict IPv4 properly and refuses IPv6 literals cleanly
 NOPY_BIN="$T/nopy-bin"
 mkdir -p "$NOPY_BIN"
 for tool in bash curl jq awk sed tr cut head cat wc stat mkdir rm mv cp mktemp dirname id grep env sleep flock sha256sum shasum chmod install cmp paste sort; do
@@ -986,6 +1016,16 @@ set +e
 env -i PATH="$NOPY_BIN" HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" BACKLOG_ALLOW_HTTP=1 BACKLOG_FORGEJO_URL="http://0177.0.0.1:3000" bash "$BACKLOG" -C "$PROJ" list >/dev/null 2>&1; rc=$?
 set -e
 assert_eq "F1: python3-absent fallback rejects octal 0177.0.0.1 (exits 2)" "$rc" "2"
+set +e
+nopy_v6="$(env -i PATH="$NOPY_BIN" HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" BACKLOG_ALLOW_HTTP=1 BACKLOG_FORGEJO_URL="http://[:::::abc:::]:3000" bash "$BACKLOG" -C "$PROJ" list 2>&1)"; rc=$?
+set -e
+assert_eq "G5: python3-absent fallback refuses malformed IPv6 (exits 2)" "$rc" "2"
+assert_contains "G5: python3-absent IPv6 error mentions python3" "$nopy_v6" "python3"
+set +e
+nopy_bind6="$(env -i PATH="$NOPY_BIN" HOME="$FAKE_HOME" bash "$FORGEJO_SETUP" --dry-run --bind ":::::abc:::" 2>&1)"; rc=$?
+set -e
+assert_eq "G5: forgejo-setup --bind without python3 refuses malformed IPv6 (exits 2)" "$rc" "2"
+assert_contains "G5: forgejo-setup IPv6 error mentions python3" "$nopy_bind6" "python3"
 nopy_lo="$(env -i PATH="$NOPY_BIN" HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_RUNTIME_DIR="$FAKE_RT" BACKLOG_FORGEJO_URL="$BASE_URL" bash "$BACKLOG" -C "$PROJ" list 2>&1)"
 assert_contains "F1: python3-absent fallback allows 127.0.0.1 with plaintext warning" "$nopy_lo" "warning: using plaintext http://"
 
@@ -1113,12 +1153,82 @@ assert_not_contains "F2: git push output never leaks base64(user:token)" "$f2_bl
 assert_eq "F2: backlog list succeeded despite hostile ambient proxy/CURL_HOME" "$f2_list_out" "nothing open"
 assert_eq "F2: forgejo-repo succeeded despite hostile ambient proxy/CURL_HOME" "$f2_fr_out" "$BASE_URL/alice/brand-new-f2.git"
 
-# F2: Explicit BACKLOG_PROXY opt-in DOES use the configured proxy
+# G1: No proxy support — even BACKLOG_PROXY with embedded creds is ignored and never on argv
 : > "$PROXY_LOG"
-set +e
-BACKLOG_PROXY="$PROXY_URL" run_bl -C "$PROJ" list >/dev/null 2>&1
-set -e
-assert_contains "F2: explicit BACKLOG_PROXY routes curl through opted-in proxy" "$(cat "$PROXY_LOG")" "GET http://127.0.0.1:$PORT/api/v1/repos/alice/demo/issues"
+g1_out="$(BACKLOG_PROXY="http://puser:PROXY_PASS_SECRET@127.0.0.1:$PROXY_PORT" run_bl -C "$PROJ" list 2>&1)"
+assert_eq "G1: BACKLOG_PROXY is completely ignored (list succeeds directly)" "$g1_out" "nothing open"
+assert_eq "G1: BACKLOG_PROXY sent zero requests to proxy stub" "$(cat "$PROXY_LOG")" ""
+
+# G3: BACKLOG_CA_BUNDLE (private CA over HTTPS; ambient SSL_CERT_FILE/CURL_CA_BUNDLE ignored)
+if command -v openssl >/dev/null 2>&1; then
+    TLS_CERT="$T/tls-cert.pem"
+    TLS_KEY="$T/tls-key.pem"
+    openssl req -x509 -newkey rsa:2048 -keyout "$TLS_KEY" -out "$TLS_CERT" \
+        -days 1 -nodes -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" 2>/dev/null
+    TLS_PF="$T/tls.port"
+    python3 - "$TLS_PF" "$TLS_CERT" "$TLS_KEY" <<'PY' &
+import ssl, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if "/api/v1/repos/alice/brand-new-tls" in self.path:
+            raw = b'{"message":"not found"}'
+            self.send_response(404)
+        else:
+            raw = b'[]'
+            self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try: self.wfile.write(raw)
+        except Exception: pass
+s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[2], sys.argv[3])
+s.socket = ctx.wrap_socket(s.socket, server_side=True)
+with open(sys.argv[1], "w") as f: f.write(str(s.server_address[1]))
+s.serve_forever()
+PY
+    PIDS+=($!)
+    for _ in $(seq 1 50); do [ -s "$TLS_PF" ] && break; sleep 0.05; done
+    TLS_URL="https://127.0.0.1:$(cat "$TLS_PF")"
+
+    # Without BACKLOG_CA_BUNDLE (even with ambient SSL_CERT_FILE & CURL_CA_BUNDLE!) -> exit 4 + clear TLS error
+    set +e
+    tls_no="$(SSL_CERT_FILE="$TLS_CERT" CURL_CA_BUNDLE="$TLS_CERT" BACKLOG_FORGEJO_URL="$TLS_URL" run_bl -C "$PROJ" list 2>&1)"; rc=$?
+    set -e
+    assert_eq "G3: self-signed HTTPS fails without BACKLOG_CA_BUNDLE (exits 4)" "$rc" "4"
+    assert_contains "G3: TLS failure message mentions TLS and BACKLOG_CA_BUNDLE" "$tls_no" "TLS verification failed"
+    assert_contains "G3: TLS failure message suggests BACKLOG_CA_BUNDLE" "$tls_no" "BACKLOG_CA_BUNDLE"
+
+    # Invalid BACKLOG_CA_BUNDLE values rejected (exit 2)
+    set +e
+    BACKLOG_CA_BUNDLE="relative/ca.pem" BACKLOG_FORGEJO_URL="$TLS_URL" run_bl -C "$PROJ" list >/dev/null 2>&1; rc_rel=$?
+    BACKLOG_CA_BUNDLE="$T/missing-ca.pem" BACKLOG_FORGEJO_URL="$TLS_URL" run_bl -C "$PROJ" list >/dev/null 2>&1; rc_mis=$?
+    BACKLOG_CA_BUNDLE="$T" BACKLOG_FORGEJO_URL="$TLS_URL" run_bl -C "$PROJ" list >/dev/null 2>&1; rc_dir=$?
+    set -e
+    assert_eq "G3: relative BACKLOG_CA_BUNDLE rejected (exits 2)" "$rc_rel" "2"
+    assert_eq "G3: missing BACKLOG_CA_BUNDLE rejected (exits 2)" "$rc_mis" "2"
+    assert_eq "G3: directory BACKLOG_CA_BUNDLE rejected (exits 2)" "$rc_dir" "2"
+
+    # With valid BACKLOG_CA_BUNDLE -> backlog AND forgejo-repo succeed over HTTPS!
+    tls_ok="$(BACKLOG_CA_BUNDLE="$TLS_CERT" BACKLOG_FORGEJO_URL="$TLS_URL" run_bl -C "$PROJ" list 2>&1)"
+    assert_eq "G3: backlog list succeeds over HTTPS with BACKLOG_CA_BUNDLE" "$tls_ok" "nothing open"
+
+    TLS_FR_CFG="$T/cfg-tls-fr"
+    mkdir -p "$TLS_FR_CFG/forgejo"; chmod 700 "$TLS_FR_CFG/forgejo"
+    printf '%s/alice\n' "$TLS_URL" > "$TLS_FR_CFG/forgejo/url"
+    printf '%s\n' "$HOST_TOK" > "$TLS_FR_CFG/forgejo/host-token"
+    chmod 600 "$TLS_FR_CFG/forgejo/"*
+    set +e
+    fr_tls_no="$(HOME="$FAKE_HOME" XDG_CONFIG_HOME="$TLS_FR_CFG" SSL_CERT_FILE="$TLS_CERT" CURL_CA_BUNDLE="$TLS_CERT" bash "$FORGEJO_REPO" check brand-new-tls 2>&1)"; rc=$?
+    set -e
+    assert_eq "G3: forgejo-repo fails without BACKLOG_CA_BUNDLE (exits 1)" "$rc" "1"
+    assert_contains "G3: forgejo-repo TLS failure message clear" "$fr_tls_no" "TLS verification failed"
+    fr_tls_ok="$(HOME="$FAKE_HOME" XDG_CONFIG_HOME="$TLS_FR_CFG" BACKLOG_CA_BUNDLE="$TLS_CERT" bash "$FORGEJO_REPO" check brand-new-tls 2>&1)"
+    assert_eq "G3: forgejo-repo succeeds over HTTPS with BACKLOG_CA_BUNDLE" "$fr_tls_ok" "$TLS_URL/alice/brand-new-tls.git"
+fi
 
 # F5: git push-to-create respects BACKLOG_GIT_TIMEOUT (does not hang indefinitely)
 if command -v timeout >/dev/null 2>&1; then
@@ -1491,11 +1601,11 @@ for iter in $(seq 1 20); do
     wait "$p1"; r1=$?; wait "$p2"; r2=$?
     set -e
     st51="$(run_bl -C "$PROJ" show 51 --json)"
-    # Winner must match the FIRST comment after "Unblocked", never stale pre-block claim!
+    # Winner must match the FIRST comment after bare unblock marker, never stale pre-block claim!
     expected_winner="$(jq -r '
         .comments as $c
-        | ([range(0;$c|length) | select($c[.].body == "Unblocked")] | last) as $u
-        | $c[$u+1].body | sub("^Claimed by:\n"; "") | sub("\n$"; "")
+        | ([range(0;$c|length) | select($c[.].body | startswith("<!-- backlog:epoch unblock -->"))] | last) as $u
+        | $c[$u+1].body | sub("^<!-- backlog:claim -->\nClaimed by:\n"; "") | sub("\n$"; "")
     ' <<<"$st51")"
     actual_winner="$(jq -r '.claimants[0] // ""' <<<"$st51")"
     if ! { { [ "$r1" = 0 ] && [ "$r2" = 7 ]; } || { [ "$r1" = 7 ] && [ "$r2" = 0 ]; }; } \
@@ -1524,7 +1634,7 @@ for iter in $(seq 1 20); do
     wait "$p1"; r1=$?; wait "$p2"; r2=$?
     set -e
     st52="$(run_bl -C "$PROJ" show 52 --json)"
-    has_unmangled="$(jq -e --arg nm "$COMMA_AGENT" 'any(.comments[]; .body == ("Claimed by:\n" + $nm))' <<<"$st52" >/dev/null && echo 1 || echo 0)"
+    has_unmangled="$(jq -e --arg nm "$COMMA_AGENT" 'any(.comments[]; .body == ("<!-- backlog:claim -->\nClaimed by:\n" + $nm))' <<<"$st52" >/dev/null && echo 1 || echo 0)"
     if ! { { [ "$r1" = 0 ] && [ "$r2" = 7 ]; } || { [ "$r1" = 7 ] && [ "$r2" = 0 ]; }; } \
         || [ "$has_unmangled" != 1 ] \
         || ! jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$st52" >/dev/null; then
@@ -1535,13 +1645,140 @@ done
 assert_eq "F4: 20x randomized comma/quotes/unicode claimant races had 0 failures" "$f4d_fails" "0"
 curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":52,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' "$BASE_URL/__test/sym_barrier" >/dev/null
 
+# G2: Orphan claim scenarios (fresh crash, stale crash, release clearing orphan, crash + 2 live racers x20)
+# G2a: Fresh orphan crash comment (age 0s <= 30s) -> release clears it even when NOT `in hand` (exits 0)!
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":53,"age_sec":0,"body":"<!-- backlog:claim -->\nClaimed by:\ncrashed-agent-A"}' \
+    "$BASE_URL/__test/inject_comment" >/dev/null
+rel_orp="$(run_bl -C "$PROJ" release 53)"
+assert_eq "G2: release clears orphan claim even when not in hand (exits 0)" "$rel_orp" "#53 released: cleared orphan claim (crashed-agent-A)"
+# Subsequent claim succeeds cleanly
+BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null
+st53_after="$(run_bl -C "$PROJ" show 53 --json)"
+if jq -e '.stands == "in hand" and .claimants == ["alice@testbox"]' <<<"$st53_after" >/dev/null; then
+    ok "G2: claim succeeds after release cleared orphan"
+else
+    bad "G2: claim after orphan release" "$st53_after"
+fi
+
+# G2b: Fresh orphan crash comment + live victim -> loser withdraws AND strips `in hand` (never in hand with 0 claimants!)
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":53,"age_sec":1,"body":"<!-- backlog:claim -->\nClaimed by:\ncrashed-fresh"}' \
+    "$BASE_URL/__test/inject_comment" >/dev/null
+set +e
+BACKLOG_CLAIM_SETTLE=0.05 run_bl -C "$PROJ" claim 53 >/dev/null 2>&1; rc=$?
+set -e
+assert_eq "G2: fresh orphan causes backoff (exits 7)" "$rc" "7"
+st53_fresh="$(run_bl -C "$PROJ" show 53 --json)"
+if jq -e '.stands == "queued" and (.claimants | length == 0) and (all(.all_labels[]; . != "in hand"))' <<<"$st53_fresh" >/dev/null; then
+    ok "G2: fresh orphan withdrawal leaves issue cleanly queued (NEVER in hand with 0 claimants)"
+else
+    bad "G2: fresh orphan left bad state" "$st53_fresh"
+fi
+
+# G2c: Stale orphan crash comment (age 120s > BACKLOG_CLAIM_STALE_SEC=30, server timestamps) -> ignored, live racer wins!
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":53,"age_sec":120,"body":"<!-- backlog:claim -->\nClaimed by:\ncrashed-stale"}' \
+    "$BASE_URL/__test/inject_comment" >/dev/null
+BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null
+st53_stale="$(run_bl -C "$PROJ" show 53 --json)"
+if jq -e '.stands == "in hand" and .claimants == ["alice@testbox"]' <<<"$st53_stale" >/dev/null; then
+    ok "G2: stale orphan (>30s server timestamp) ignored and live claimant wins"
+else
+    bad "G2: stale orphan blocked live claimant" "$st53_stale"
+fi
+
+# G2d: 20x randomized crash + 2 live racers (10 stale orphan + 10 fresh orphan) -> NEVER in hand with 0 claimants!
+g2_fails=0
+for iter in $(seq 1 20); do
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
+    if [ $((iter % 2)) -eq 0 ]; then
+        o_age=120
+    else
+        o_age=1
+    fi
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+        -d "{\"number\":53,\"age_sec\":$o_age,\"body\":\"<!-- backlog:claim -->\\nClaimed by:\\ncrashed-ghost\"}" \
+        "$BASE_URL/__test/inject_comment" >/dev/null
+    curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+        -d '{"number":53,"count":2,"delay_label_for":{},"rand_jitter_ms":20}' \
+        "$BASE_URL/__test/sym_barrier" >/dev/null
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r1" \
+        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="live-A" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
+        bash "$BACKLOG" -C "$PROJ" claim 53 >/dev/null 2>&1 & p1=$!
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_CFG" XDG_DATA_HOME="$FAKE_DAT" XDG_RUNTIME_DIR="$T/rt-r2" \
+        PATH="$WRAP_BIN:$PATH" BACKLOG_AGENT="live-B" BACKLOG_ALLOW_HTTP=1 BACKLOG_CLAIM_SETTLE=0.05 \
+        bash "$BACKLOG" -C "$PROJ" claim 53 >/dev/null 2>&1 & p2=$!
+    set +e
+    wait "$p1"; r1=$?; wait "$p2"; r2=$?
+    set -e
+    st53="$(run_bl -C "$PROJ" show 53 --json)"
+    if [ "$o_age" -eq 120 ]; then
+        if ! { { [ "$r1" = 0 ] && [ "$r2" = 7 ]; } || { [ "$r1" = 7 ] && [ "$r2" = 0 ]; }; } \
+            || ! jq -e '.stands == "in hand" and (.claimants | length == 1)' <<<"$st53" >/dev/null; then
+            g2_fails=$((g2_fails + 1))
+            printf '  g2 stale iter %d failed: r=(%d,%d) state=%s\n' "$iter" "$r1" "$r2" "$(jq -c '{stands,claimants}' <<<"$st53")" >&2
+        fi
+    else
+        if [ "$r1" -ne 7 ] || [ "$r2" -ne 7 ] \
+            || ! jq -e '.stands == "queued" and (.claimants | length == 0) and (all(.all_labels[]; . != "in hand"))' <<<"$st53" >/dev/null; then
+            g2_fails=$((g2_fails + 1))
+            printf '  g2 fresh iter %d failed: r=(%d,%d) state=%s\n' "$iter" "$r1" "$r2" "$(jq -c '{stands,claimants,all_labels}' <<<"$st53")" >&2
+        fi
+    fi
+done
+assert_eq "G2: 20x randomized crash + 2 live racers never left in-hand with 0 claimants" "$g2_fails" "0"
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53,"count":0,"delay_label_for":{},"rand_jitter_ms":0}' "$BASE_URL/__test/sym_barrier" >/dev/null
+
+# G4: Ordinary prose notes allowed & never reset epochs; marker text refused on note/block/done/drop
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
+assert_eq "G4: ordinary note starting with 'Done: ' allowed" "$(run_bl -C "$PROJ" note 53 "Done: verified build")" "#53 noted"
+assert_eq "G4: ordinary note starting with 'Released ' allowed" "$(run_bl -C "$PROJ" note 53 "Released v1.2 to staging")" "#53 noted"
+# Claim by agent-A, then post ordinary "Done: ..." note, then agent-B tries to claim -> agent-A's claim still wins (note did NOT reset epoch!)
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":53,"age_sec":0,"body":"<!-- backlog:claim -->\nClaimed by:\nagent-A"}' \
+    "$BASE_URL/__test/inject_comment" >/dev/null
+run_bl -C "$PROJ" note 53 "Done: verified build" >/dev/null
+set +e
+BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 --to "agent-B" >/dev/null 2>&1; g4_rc=$?
+set -e
+assert_eq "G4: ordinary 'Done: ...' note did not reset active claim epoch" "$g4_rc" "7"
+
+for spoof_cmd in note block "done" drop; do
+    for spoof_txt in '<!-- backlog:claim -->' '<!-- backlog:epoch release -->' $'Claimed by:\nspoof-user'; do
+        set +e
+        sp_out="$(run_bl -C "$PROJ" "$spoof_cmd" 53 "$spoof_txt" 2>&1)"; sp_rc=$?
+        set -e
+        assert_eq "G4: $spoof_cmd refuses reserved marker text (exits 2)" "$sp_rc" "2"
+        assert_contains "G4: $spoof_cmd explains reserved marker" "$sp_out" "reserved backlog"
+    done
+done
+# G4 compatibility: earlier comment format ("Claimed by:\nlegacy" + "Unblocked: ok") still recognised
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"number":53}' "$BASE_URL/__test/reset_issue" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":53,"age_sec":0,"body":"Claimed by:\nlegacy-agent"}' \
+    "$BASE_URL/__test/inject_comment" >/dev/null
+curl -q -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
+    -d '{"number":53,"age_sec":0,"body":"Unblocked: earlier format answer"}' \
+    "$BASE_URL/__test/inject_comment" >/dev/null
+BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 53 >/dev/null
+st53_compat="$(run_bl -C "$PROJ" show 53 --json)"
+if jq -e '.stands == "in hand" and .claimants == ["alice@testbox"]' <<<"$st53_compat" >/dev/null; then
+    ok "G4: earlier Unblocked: comment format ends epoch cleanly"
+else
+    bad "G4: earlier format compat" "$st53_compat"
+fi
+
 # F5: release by non-claimant succeeds AND prints whose claim it removed
 BACKLOG_CLAIM_SETTLE=0 run_bl -C "$PROJ" claim 3 --to "agent-owner" >/dev/null
 rel_non="$(run_bl -C "$PROJ" release 3)"
 assert_eq "F5: release by non-claimant prints whose claim was removed" "$rel_non" "#3 released (was: agent-owner): back in the queue"
 
-# Clean up synthetic race issues 50/51/52 before next test
-for rnum in 50 51 52; do
+# Clean up synthetic race issues 50/51/52/53 before next test
+for rnum in 50 51 52 53; do
     run_bl -C "$PROJ" "done" "$rnum" "race cleanup" >/dev/null
 done
 

@@ -1,0 +1,2 @@
+generated random password is 'StubRandomAdminPass_9876543210ab'
+New user 'alice' has been successfully created!

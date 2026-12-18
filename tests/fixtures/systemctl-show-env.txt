@@ -1,0 +1,2 @@
+LANG=C.UTF-8
+PATH=/usr/local/bin:/usr/bin:/bin

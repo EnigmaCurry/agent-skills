@@ -29,8 +29,8 @@ Usage:
 
 Reads ${XDG_CONFIG_HOME:-~/.config}/forgejo/url and host-token
 (or $FORGEJO_TOKEN_FILE). Plain http:// to public hosts requires
-BACKLOG_ALLOW_HTTP=1. Ambient proxy variables are ignored; set
-BACKLOG_PROXY to opt in to an explicit proxy.
+BACKLOG_ALLOW_HTTP=1. Proxies are not supported (ambient proxy variables
+are ignored). Set BACKLOG_CA_BUNDLE to an absolute path to trust a private CA.
 USAGE
     exit 2
 }
@@ -101,7 +101,7 @@ valid_name() {
 # BEGIN SHARED HOST CLASSIFIER
 # Strictly classify a URL host or --bind address without globs on arbitrary text.
 # Usage: classify_host RAW_HOST [url|bind]
-# Outputs one of: invalid | wildcard | loopback-ip | private-ip | public-ip | localhost | public
+# Outputs one of: invalid | ipv6-needs-python3 | wildcard | loopback-ip | private-ip | public-ip | localhost | public
 classify_host() {
     local LC_ALL=C raw="${1:-}" mode="${2:-url}"
     [ -n "$raw" ] || { printf 'invalid'; return 0; }
@@ -153,17 +153,8 @@ else:
 PY
             return 0
         fi
-        # Fallback when python3 is absent: strict hex/colon check; only unspecified
-        # is wildcard, any other valid IPv6 literal is treated conservatively as public-ip.
-        if [[ "$inner" =~ ^[0-9a-fA-F:]+$ ]]; then
-            if [[ "$inner" =~ ^[0:]+$ ]]; then
-                printf 'wildcard'
-            else
-                printf 'public-ip'
-            fi
-        else
-            printf 'invalid'
-        fi
+        # Without python3, refuse IPv6 literals rather than risking loose parsing.
+        printf 'ipv6-needs-python3'
         return 0
     fi
 
@@ -261,20 +252,24 @@ validate_server_url() {
         host_only="${authority%%]*}]"
         local after_bracket="${authority#"$host_only"}"
         if [ -n "$after_bracket" ]; then
-            [[ "$after_bracket" =~ ^:[0-9]{1,5}$ ]] || die "Forgejo URL has an invalid port"
+            local port_part="${after_bracket#:}"
+            [[ "$after_bracket" == :* && "$port_part" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port_part" -ge 1 ] && [ "$port_part" -le 65535 ] \
+                || die "Forgejo URL has an invalid port (must be 1-65535)"
         fi
     else
         host_only="${authority%%:*}"
         if [ "$authority" != "$host_only" ]; then
             local port_part="${authority#*:}"
-            [[ "$port_part" =~ ^[0-9]{1,5}$ ]] || die "Forgejo URL has an invalid port"
+            [[ "$port_part" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port_part" -ge 1 ] && [ "$port_part" -le 65535 ] \
+                || die "Forgejo URL has an invalid port (must be 1-65535)"
         fi
     fi
     [ -n "$host_only" ] && [ "$host_only" != "[]" ] || die "Forgejo URL is missing a host"
     hclass="$(classify_host "$host_only" url)"
     case "$hclass" in
-        invalid)  die "Forgejo URL has an invalid host" ;;
-        wildcard) die "Forgejo URL cannot use an unspecified wildcard address" ;;
+        invalid)            die "Forgejo URL has an invalid host" ;;
+        ipv6-needs-python3) die "IPv6 literal '$host_only' requires python3 for strict validation" ;;
+        wildcard)           die "Forgejo URL cannot use an unspecified wildcard address" ;;
     esac
     if [ "$scheme" = http ]; then
         case "$hclass" in
@@ -299,10 +294,13 @@ name="$2"
 valid_name "$name" || \
     die "\"$name\" is not a valid repository name: use ASCII letters, digits, '-', '_' and '.' (at most 100, no leading '-' or '.', no '..', not ending in .git/.wiki)"
 
-if [ -n "${BACKLOG_PROXY:-}" ]; then
-    if [[ "$BACKLOG_PROXY" =~ [[:space:][:cntrl:]] ]]; then
-        die "BACKLOG_PROXY must not contain whitespace or control characters"
+if [ -n "${BACKLOG_CA_BUNDLE:-}" ]; then
+    [[ "$BACKLOG_CA_BUNDLE" == /* ]] || die "BACKLOG_CA_BUNDLE must be an absolute path"
+    if [[ "$BACKLOG_CA_BUNDLE" =~ [[:cntrl:]] ]]; then
+        die "BACKLOG_CA_BUNDLE must not contain control characters"
     fi
+    [ -f "$BACKLOG_CA_BUNDLE" ] && [ -r "$BACKLOG_CA_BUNDLE" ] && [ -s "$BACKLOG_CA_BUNDLE" ] \
+        || die "BACKLOG_CA_BUNDLE must be a readable non-empty regular file: $BACKLOG_CA_BUNDLE"
 fi
 
 TMP="$(umask 077; mktemp -d)"
@@ -339,6 +337,7 @@ api() {
     local method="$1" path="$2" data_file="${3-}" old_umask rc=0
     local args=(
         -q -sS --path-as-is
+        --noproxy '*'
         --proto '=http,https'
         --max-redirs 0
         --connect-timeout "${FORGEJO_CONNECT_TIMEOUT:-5}"
@@ -348,10 +347,8 @@ api() {
         -H "@$TMP/auth"
         -H 'Accept: application/json'
     )
-    if [ -n "${BACKLOG_PROXY:-}" ]; then
-        args+=(--proxy "$BACKLOG_PROXY")
-    else
-        args+=(--noproxy '*')
+    if [ -n "${BACKLOG_CA_BUNDLE:-}" ]; then
+        args+=(--cacert "$BACKLOG_CA_BUNDLE")
     fi
     if [ -n "$data_file" ]; then
         args+=(-H 'Content-Type: application/json' --data-binary "@$data_file")
@@ -366,7 +363,12 @@ api() {
     CUR_CHILD_PID=""
     umask "$old_umask"
     if [ "$rc" -ne 0 ]; then
-        die "cannot reach Forgejo at $server"
+        case "$rc" in
+            35|51|58|60|77)
+                die "TLS verification failed for $server (set BACKLOG_CA_BUNDLE=/path/to/ca.pem for a private CA)" ;;
+            *)
+                die "cannot reach Forgejo at $server" ;;
+        esac
     fi
     API_CODE="$(cat "$TMP/code" 2>/dev/null || true)"
     [ -n "$API_CODE" ] || die "cannot reach Forgejo at $server"

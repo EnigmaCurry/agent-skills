@@ -115,7 +115,7 @@ done
 # BEGIN SHARED HOST CLASSIFIER
 # Strictly classify a URL host or --bind address without globs on arbitrary text.
 # Usage: classify_host RAW_HOST [url|bind]
-# Outputs one of: invalid | wildcard | loopback-ip | private-ip | public-ip | localhost | public
+# Outputs one of: invalid | ipv6-needs-python3 | wildcard | loopback-ip | private-ip | public-ip | localhost | public
 classify_host() {
     local LC_ALL=C raw="${1:-}" mode="${2:-url}"
     [ -n "$raw" ] || { printf 'invalid'; return 0; }
@@ -167,17 +167,8 @@ else:
 PY
             return 0
         fi
-        # Fallback when python3 is absent: strict hex/colon check; only unspecified
-        # is wildcard, any other valid IPv6 literal is treated conservatively as public-ip.
-        if [[ "$inner" =~ ^[0-9a-fA-F:]+$ ]]; then
-            if [[ "$inner" =~ ^[0:]+$ ]]; then
-                printf 'wildcard'
-            else
-                printf 'public-ip'
-            fi
-        else
-            printf 'invalid'
-        fi
+        # Without python3, refuse IPv6 literals rather than risking loose parsing.
+        printf 'ipv6-needs-python3'
         return 0
     fi
 
@@ -269,6 +260,8 @@ IS_LOOPBACK=0
 case "$BIND_CLASS" in
     wildcard)
         usage_err "refusing wildcard bind address '$BIND': choose 127.0.0.1 or a specific private interface IP" ;;
+    ipv6-needs-python3)
+        usage_err "IPv6 bind address '$BIND' requires python3 for strict validation" ;;
     loopback-ip)
         IS_LOOPBACK=1 ;;
     private-ip|public-ip)
@@ -278,7 +271,7 @@ case "$BIND_CLASS" in
 esac
 BIND="${BIND#[}"
 BIND="${BIND%]}"
-[[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || usage_err "invalid port: $PORT"
+[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || usage_err "invalid port: $PORT (must be 1-65535)"
 valid_user "$ADMIN_USER" || usage_err "invalid username: $ADMIN_USER"
 [ -n "$ADMIN_EMAIL" ] || ADMIN_EMAIL="${ADMIN_USER}@localhost.invalid"
 valid_email "$ADMIN_EMAIL" || usage_err "invalid email: $ADMIN_EMAIL"

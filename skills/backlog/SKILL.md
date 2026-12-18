@@ -22,9 +22,9 @@ Projects opt in explicitly via a `.forgejo-backlog` file at the repository root
 (`url` and `backlog-token`, falling back to `host-token`). Never open or print
 token files. Plain `http://` to non-private hosts is refused unless
 `BACKLOG_ALLOW_HTTP=1` (strict IPv4/IPv6 loopback/private literals and
-`localhost` warn once per run unless `BACKLOG_ALLOW_HTTP=1`). Ambient proxy
-variables are ignored so tokens are never redirected; set `BACKLOG_PROXY` to
-opt in explicitly.
+`localhost` warn once per run unless `BACKLOG_ALLOW_HTTP=1`). Proxies are not
+supported and ambient proxy variables are ignored; to trust a private CA over
+`https://`, set `BACKLOG_CA_BUNDLE` to the absolute path of the CA PEM file.
 
 ## 1. Check status first
 
@@ -82,17 +82,23 @@ Run `bash "${CLAUDE_SKILL_DIR}/backlog" status --offline` (or `list`).
   - Always claim with `next` or `claim N` before starting work on a queued item.
   - Set `BACKLOG_AGENT` (or pass `--to "NAME"`) to identify who holds the task.
   - Same-host claims serialize via `flock`; Forgejo has no atomic server-side
-    claim, so multiple hosts can race. Each claim posts a multi-line claim
-    comment (`Claimed by:\n<name>`) and attaches `in hand` + claimant labels in
-    a single API call. The winner is decided deterministically by claim comments
-    alone (lowest comment ID in the current epoch, ended by any release, block,
-    unblock, done, drop, or reopen): losers remove only their own claimant label
-    and exit `7` (`next` automatically backs off and tries the next queued task).
+    claim, so multiple hosts can race. Each claim posts a machine-marked claim
+    comment (`<!-- backlog:claim -->`) and attaches `in hand` + claimant labels
+    in one API call. The winner is the lowest valid comment ID in the current
+    epoch (ended by any `release`, `block`, `unblock`, `done`, `drop`, or
+    `reopen`): losers remove their own claimant label and exit `7` (`next`
+    backs off and tries the next queued task), stripping `in hand` too if no
+    claimant remains. Unbacked claim comments older than `BACKLOG_CLAIM_STALE_SEC`
+    (default 30s, measured from server timestamps) are ignored as crashed-claimant
+    orphans, and `release N` can also clear an orphan claim on a queued issue.
+  - **Trust model:** claims are cooperative and advisory among agents who can
+    all write to a private repository; anyone who can comment can claim,
+    release, or disturb a claim — this prevents collisions, not sabotage.
 - **Progress, blocking, and closing:**
   - `note N - <<'EOF' ... EOF` — add a progress comment.
   - `block N "QUESTION"` — waits on the user (clears `in hand` and claimants).
   - `unblock N [ANSWER]` — returns a blocked item to the queue.
-  - `release N` — remove claimants (printing whose claim was removed) and clear `in hand` when none remain.
+  - `release N` — remove claimants (printing whose claim was removed) and clear `in hand` when none remain, or clear an orphan claim comment on a queued issue.
   - `done N [TEXT]` — close when finished (capture any follow-ups first).
   - `drop N [TEXT]` — label `dropped` and close.
   - `reopen N [TEXT]` — reopen a closed/dropped item back to the queue.

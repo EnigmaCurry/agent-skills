@@ -96,8 +96,11 @@ waiting on the user, and `bash skills/backlog/forgejo-setup --dry-run` to
 preview setting up a local Forgejo service. Run
 `bash skills/backlog/backlog --help` for the full CLI and exit codes
 (`write:issue,read:repository` token for daily use, or
-`write:issue,write:repository` to create repositories; ambient proxies are
-ignored unless `BACKLOG_PROXY` is set).
+`write:issue,write:repository` to create repositories; proxies are not
+supported and ambient proxy variables are ignored; set `BACKLOG_CA_BUNDLE`
+to trust a private CA over `https://`). Claims are cooperative and advisory
+among writers on a private repository (anyone who can comment can claim,
+release, or disturb a claim — it prevents collisions, not sabotage).
 
 Needs `curl`, `jq`, and `bash` (plus `git` for push-to-create, `flock` for
 same-host claim serialization, and `podman` + `systemd --user` for

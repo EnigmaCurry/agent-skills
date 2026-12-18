@@ -100,7 +100,10 @@ preview setting up a local Forgejo service. Run
 supported and ambient proxy variables are ignored; set `BACKLOG_CA_BUNDLE`
 to trust a private CA over `https://`). Claims are cooperative and advisory
 among writers on a private repository (anyone who can comment can claim,
-release, or disturb a claim — it prevents collisions, not sabotage).
+release, or disturb a claim — it prevents collisions, not sabotage). Give each
+agent a distinct `BACKLOG_AGENT`; a claimant slower than half of
+`BACKLOG_CLAIM_STALE_SEC` gives up rather than risking a split brain, and
+web-UI edits to comments can strip hidden HTML markers.
 
 Needs `curl`, `jq`, and `bash` (plus `git` for push-to-create, `flock` for
 same-host claim serialization, and `podman` + `systemd --user` for

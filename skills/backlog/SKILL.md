@@ -80,20 +80,29 @@ Run `bash "${CLAUDE_SKILL_DIR}/backlog" status --offline` (or `list`).
   - `label N +TAG -TAG ...` (free labels and `idea`; refuses reserved labels)
 - **Claim etiquette (`next` / `claim`):**
   - Always claim with `next` or `claim N` before starting work on a queued item.
-  - Set `BACKLOG_AGENT` (or pass `--to "NAME"`) to identify who holds the task.
+  - Set a distinct `BACKLOG_AGENT` per agent (or pass `--to "NAME"`) to identify
+    who holds the task.
   - Same-host claims serialize via `flock`; Forgejo has no atomic server-side
     claim, so multiple hosts can race. Each claim posts a machine-marked claim
-    comment (`<!-- backlog:claim -->`) and attaches `in hand` + claimant labels
-    in one API call. The winner is the lowest valid comment ID in the current
-    epoch (ended by any `release`, `block`, `unblock`, `done`, `drop`, or
-    `reopen`): losers remove their own claimant label and exit `7` (`next`
-    backs off and tries the next queued task), stripping `in hand` too if no
-    claimant remains. Unbacked claim comments older than `BACKLOG_CLAIM_STALE_SEC`
-    (default 30s, measured from server timestamps) are ignored as crashed-claimant
-    orphans, and `release N` can also clear an orphan claim on a queued issue.
-  - **Trust model:** claims are cooperative and advisory among agents who can
-    all write to a private repository; anyone who can comment can claim,
-    release, or disturb a claim — this prevents collisions, not sabotage.
+    comment (`<!-- backlog:claim -->`), settles briefly, and decides from
+    current-epoch comments before touching any labels: the lowest valid comment
+    ID in the current epoch (ended by any `release`, `block`, `unblock`, `done`,
+    `drop`, or `reopen`) wins and attaches `in hand` + claimant labels in one
+    combined API call, then re-checks once. Losers never touch labels — they
+    delete only their own claim comment and exit `7` (`next` backs off and tries
+    the next queued task). Unbacked claim comments older than
+    `BACKLOG_CLAIM_STALE_SEC` (default 30s, measured from server timestamps and
+    HTTP `Date`) are ignored as crashed-claimant orphans, and `release N` can
+    also clear an orphan claim on a queued issue.
+  - **Trust model and residual risks:** claims are cooperative and advisory
+    among agents who can all write to a private repository; anyone who can
+    comment can claim, release, or disturb a claim — this prevents collisions,
+    not sabotage. Use a distinct `BACKLOG_AGENT` per agent. A claimant that
+    stalls longer than half of `BACKLOG_CLAIM_STALE_SEC` before completing its
+    claim gives up cleanly (exits `7`) rather than risking a split brain. A
+    web-UI edit to a claim or epoch comment can remove a hidden HTML marker, and
+    a token that returns HTTP `403` on comment deletion leaves a loser's claim
+    comment until `BACKLOG_CLAIM_STALE_SEC` expires.
 - **Progress, blocking, and closing:**
   - `note N - <<'EOF' ... EOF` — add a progress comment.
   - `block N "QUESTION"` — waits on the user (clears `in hand` and claimants).
